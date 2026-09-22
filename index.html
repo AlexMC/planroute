@@ -1377,8 +1377,16 @@
           privacy policy says request logs and route coordinates are kept for
           two weeks, plus up to ten days in backups. Map providers receive the
           viewed tile coordinates; map, font, and code providers receive
-          ordinary web request data such as an IP address. PlanRoute itself
-          has no account or behavioral analytics.
+          ordinary web request data such as an IP address.
+          PlanRoute uses GoatCounter to count aggregate visits, generated
+          routes, and GPX exports. It sends no coordinates, place searches,
+          route geometry, personal library data, query string, referrer, or
+          persistent identifier. GoatCounter receives ordinary request
+          metadata to produce aggregate counts, does not store IP addresses or
+          full user-agent values, and uses no visitor cookies or browser
+          storage. See the
+          <a href="https://www.goatcounter.com/help/privacy" target="_blank"
+             rel="noopener">GoatCounter privacy documentation</a>.
           Read the
           <a href="https://www.geoapify.com/privacy-policy/" target="_blank"
              rel="noopener">Geoapify privacy policy</a> and
@@ -2689,7 +2697,7 @@ $("use-loc").addEventListener("click", () => {
 /* ---------------- shared entity store ----------------
    Every saved collection uses the same validation, duplicate and ordering
    catalog. Rendering consumes snapshots; only the selected Store persists. */
-const PLANROUTE_BUILD = Object.freeze({"target":"public","environment":"production","geoapifyEndpoint":"https://api-eu.geoapify.com/v1/geocode/search","geoapifyKey":"9c5b64a0890c4fec9bc5471cc44b4f0c","feedbackEmail":"alexandre.carvalho+planroute@gmail.com"});
+const PLANROUTE_BUILD = Object.freeze({"target":"public","environment":"production","geoapifyEndpoint":"https://api-eu.geoapify.com/v1/geocode/search","geoapifyKey":"9c5b64a0890c4fec9bc5471cc44b4f0c","feedbackEmail":"alexandre.carvalho+planroute@gmail.com","goatcounterEndpoint":"https://planroute.goatcounter.com/count"});
 
 function normalizedConfiguredEndpoint(value, label, trailingSlash) {
   const url = new URL(value);
@@ -2710,6 +2718,48 @@ const FEEDBACK_EMAIL = PLANROUTE_BUILD.feedbackEmail;
 const feedbackLink = $("feedback-link");
 feedbackLink.href = "mailto:" + FEEDBACK_EMAIL
   + "?subject=" + encodeURIComponent("PlanRoute feedback");
+const PLANROUTE_USAGE = {
+  visit() {},
+  routeGenerated() {},
+  gpxExport() {},
+};
+const GOATCOUNTER_ENDPOINT = normalizedConfiguredEndpoint(
+  PLANROUTE_BUILD.goatcounterEndpoint, "GoatCounter endpoint", false);
+const GOATCOUNTER_VISIT_URL = GOATCOUNTER_ENDPOINT + "?p=%2Fplanroute%2F";
+const GOATCOUNTER_ROUTE_URL = GOATCOUNTER_ENDPOINT + "?p=route-generated&e=1&ns=1";
+const GOATCOUNTER_EXPORT_URL = GOATCOUNTER_ENDPOINT + "?p=gpx-export&e=1&ns=1";
+const COUNTED_GENERATED_ROUTES = new WeakSet();
+
+function sendGoatCounterMetric(url) {
+  if (PLANROUTE_BUILD.environment !== "production") return;
+  try {
+    fetch(url, {
+      method: "POST",
+      mode: "no-cors",
+      credentials: "omit",
+      cache: "no-store",
+      keepalive: true,
+      referrerPolicy: "no-referrer",
+    }).catch(() => {});
+  } catch (_) {
+    // Analytics is best effort and must never affect route planning or export.
+  }
+}
+
+Object.assign(PLANROUTE_USAGE, {
+  visit() {
+    sendGoatCounterMetric(GOATCOUNTER_VISIT_URL);
+  },
+  routeGenerated(feature) {
+    if (!feature || COUNTED_GENERATED_ROUTES.has(feature)) return;
+    COUNTED_GENERATED_ROUTES.add(feature);
+    sendGoatCounterMetric(GOATCOUNTER_ROUTE_URL);
+  },
+  gpxExport() {
+    sendGoatCounterMetric(GOATCOUNTER_EXPORT_URL);
+  },
+});
+PLANROUTE_USAGE.visit();
 const STORE_COLLECTIONS = Object.freeze(["areas", "places", "routes", "blocks", "notes"]);
 const LOCAL_ROOT_KEY = "planroute.public.library.v1";
 const LOCAL_WRITER_LEASE_KEY = LOCAL_ROOT_KEY + ".writer";
@@ -6685,6 +6735,7 @@ function selectCandidate(id) {
   updateCandidateUseControls(session);
   renderRoute(candidate.feature, candidate.spec, false);
   hideStatus();
+  PLANROUTE_USAGE.routeGenerated(candidate.feature);
 }
 
 function applyRouteSpec(spec) {
@@ -6953,6 +7004,7 @@ async function plotSingleRoute(spec, targetM, seq) {
     }
   }
   drawRoute(feature, note, spec);
+  PLANROUTE_USAGE.routeGenerated(feature);
 }
 
 async function plot() {
@@ -7172,17 +7224,19 @@ $("export").addEventListener("click", () => {
     && navigator.canShare && navigator.canShare({ files: [file] });
   if (useShare) {
     // must be called synchronously inside the click gesture (iOS)
-    navigator.share({ files: [file], title: S.lastRoute.name }).catch((e) => {
-      if (e && e.name === "AbortError") return; // user closed the share sheet
-      // real failure: try to deliver anyway, but the synthetic click may run
-      // outside the tap's activation window — so also route the NEXT tap
-      // straight to download and tell the user
-      S.shareFailed = true;
-      downloadFile(file);
-      showStatus("info", "Sharing didn't work — if no file appeared, tap Export again to download it.");
-    });
+    navigator.share({ files: [file], title: S.lastRoute.name })
+      .then(() => PLANROUTE_USAGE.gpxExport())
+      .catch((e) => {
+        if (e && e.name === "AbortError") return; // user closed the share sheet
+        // Real failure: try to deliver anyway, but the synthetic click may run
+        // outside the tap's activation window — so also route the NEXT tap
+        // straight to download and tell the user.
+        S.shareFailed = true;
+        if (downloadFile(file)) PLANROUTE_USAGE.gpxExport();
+        showStatus("info", "Sharing didn't work — if no file appeared, tap Export again to download it.");
+      });
   } else {
-    downloadFile(file);
+    if (downloadFile(file)) PLANROUTE_USAGE.gpxExport();
   }
 });
 
@@ -7388,6 +7442,7 @@ async function reshapeAt(grabIndex, dropLL, seq) {
       vias: orderedVias(spec.start).map((l) => L.latLng(l.lat, l.lng)),
     });
     drawRoute(feature, null, newSpec);
+    PLANROUTE_USAGE.routeGenerated(feature);
   } catch (e) {
     if (generation === S.plotSeq) {
       showStatus("err", "Can't route through there — the route is unchanged.");
@@ -7603,6 +7658,7 @@ async function avoidRetrace(atLL) {
     });
     drawRoute(feature, "Rerouted: " + Math.round(rt.pct) + "% doubling back down to "
       + Math.round(after) + "%.", trimmedSpec);
+    PLANROUTE_USAGE.routeGenerated(feature);
   } catch (e) {
     if (generation === S.plotSeq) {
       showStatus("err", "Can't route around that — the only way through is the way back.");
