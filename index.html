@@ -753,7 +753,7 @@
     outline: 3px solid var(--blaze); outline-offset: 3px;
   }
   .retrace-dot { cursor: pointer; }
-  .leaflet-interactive.route-grab { cursor: grab; }
+  .leaflet-interactive.route-grab { cursor: grab; touch-action: none; }
   .leaflet-container { font-family: 'IBM Plex Mono', monospace; }
 
   /* long-press / right-click menu on the map */
@@ -1207,7 +1207,7 @@
         <span class="planner-step-number" id="review-step-number" aria-hidden="true">4</span>
         <div>
           <h2 class="planner-step-title" id="review-step-title">Review and adjust</h2>
-          <p class="planner-step-help" id="review-step-help">Drag the route to reshape it. Tap retraced sections to remove detours.</p>
+          <p class="planner-step-help" id="review-step-help">Drag the route to reshape it; it snaps to the nearest track. Tap retraced sections to remove detours.</p>
         </div>
       </header>
       <div class="res-title">— Route log —</div>
@@ -7274,62 +7274,27 @@ function nearestRouteIndex(coords, ll, startIndex) {
   return { index: bestI, metres: best };
 }
 
-let dragGhost = null;
-
-function enableRouteDragging(feature, spec) {
-  if (!S.routeLayer) return;
-  const coords = routeCoords(feature);
-
-  // a fat invisible line makes the route easy to grab on a phone
-  const grab = L.geoJSON(feature, {
-    style: { color: "#000", weight: 22, opacity: 0, lineCap: "round", className: "route-grab" },
-    interactive: true,
-  }).addTo(S.routeLayer);
-
-  grab.on("mousedown touchstart", (e) => {
-    if (S.busy) return;
-    const startLL = e.latlng || (e.originalEvent && map.mouseEventToLatLng(e.originalEvent));
-    if (!startLL) return;
-    const hit = nearestRouteIndex(coords, startLL);
-    const seq = legIndexAt(coords, hit.index, spec);
-
-    map.dragging.disable();
-    if (dragGhost) map.removeLayer(dragGhost);
-    dragGhost = L.circleMarker(startLL, {
-      radius: 7, color: "#e2571b", fillColor: "#fff", fillOpacity: 1, weight: 3,
-    }).addTo(map);
-
-    const move = (ev) => {
-      const ll = ev.latlng || map.mouseEventToLatLng(ev.originalEvent || ev);
-      if (ll && dragGhost) dragGhost.setLatLng(ll);
-    };
-    const done = (ev) => {
-      map.off("mousemove", move); map.off("touchmove", move);
-      map.off("mouseup", done); map.off("touchend", done);
-      map.dragging.enable();
-      const ll = (dragGhost && dragGhost.getLatLng()) || startLL;
-      if (dragGhost) { map.removeLayer(dragGhost); dragGhost = null; }
-      // ignore a tap that didn't really move
-      if (Math.hypot((ll.lng - startLL.lng) * 88000, (ll.lat - startLL.lat) * 111320) < 30) return;
-      reshapeAt(hit.index, ll, seq);
-    };
-    map.on("mousemove", move); map.on("touchmove", move);
-    map.on("mouseup", done); map.on("touchend", done);
-    L.DomEvent.stop(e);
-  });
+/* The point on a line closest to `ll`, on a local flat projection — accurate
+   over the few hundred metres a drag spans. Snapping to vertices only would
+   jump to the nearest bend on a long straight track. */
+function closestPointOnLine(coords, ll) {
+  const kx = 111320 * Math.cos(ll.lat * Math.PI / 180), ky = 111320;
+  let best = Infinity, out = null;
+  for (let i = 1; i < coords.length; i++) {
+    const ax = (coords[i - 1][0] - ll.lng) * kx, ay = (coords[i - 1][1] - ll.lat) * ky;
+    const dx = (coords[i][0] - ll.lng) * kx - ax, dy = (coords[i][1] - ll.lat) * ky - ay;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+    const px = ax + t * dx, py = ay + t * dy;
+    const d = Math.hypot(px, py);
+    if (d < best) { best = d; out = L.latLng(ll.lat + py / ky, ll.lng + px / kx); }
+  }
+  return out;
 }
 
-/* Reshape only the stretch you grabbed: keep the route either side, re-route
-   the span between the two nearest anchors through the dropped point, and
-   splice it back in. The rest of the route is untouched — no re-planning, no
-   new random loop, nothing else moves. */
-async function reshapeAt(grabIndex, dropLL, seq) {
-  if (!S.lastRoute || S.busy) return;
-  const generation = S.plotSeq;
-  const oldFeature = S.lastRoute.feature;
-  const spec = S.lastRoute.spec;
-  const coords = routeCoords(oldFeature);
-
+/* Which stretch of the route a drag re-routes: the span between the two fixed
+   points around the grab, trimmed to the drag's own reach. */
+function reshapeSpan(coords, spec, grabIndex, dropLL) {
   // anchors = the fixed points of the route in the order they're visited
   const anchorIdx = [0];
   (spec.vias || []).forEach((v) => anchorIdx.push(nearestRouteIndex(coords, v).index));
@@ -7366,93 +7331,248 @@ async function reshapeAt(grabIndex, dropLL, seq) {
   };
   const newLo = Math.min(walkBudget(-1), grabIndex - PAD);
   const newHi = Math.max(walkBudget(+1), grabIndex + PAD);
-  lo = Math.max(lo, Math.max(0, newLo));
-  hi = Math.min(hi, Math.min(coords.length - 1, newHi));
+  return {
+    lo: Math.max(lo, Math.max(0, newLo)),
+    hi: Math.min(hi, Math.min(coords.length - 1, newHi)),
+  };
+}
 
-  S.busy = true;
+/* Route the grabbed stretch through the pointer. BRouter matches the pointer
+   to the nearest way the current profile may use, so the leg it returns IS the
+   snap: the point on that leg closest to the pointer is where the route will
+   pass. The live preview and the final drop both come from here, so what the
+   drag shows is what the drop commits. */
+async function planReshape(base, grabIndex, pointerLL, signal) {
+  const coords = base.coords, spec = base.spec;
+  const span = reshapeSpan(coords, spec, grabIndex, pointerLL);
+  const a = coords[span.lo], b = coords[span.hi];
+  // Honour retraces already removed: without these the new leg can be routed
+  // straight back down ground the user just trimmed, recreating the detour
+  // and — on a loop — folding it into an out-and-back.
+  const keep = [spec.start].concat(spec.vias || []).concat(spec.end ? [spec.end] : []).concat([pointerLL]);
+  const avoid = (S.avoidNogos || []).filter((g) => !keep.some((p) =>
+    Math.hypot((g.lng - p.lng) * 88000, (g.lat - p.lat) * 111320) < 150));
+  const options = { signal: signal };
+  const pid = await getProfileId(spec.vehicle, spec.trails, spec.flat, false, options);
+  const points = [[a[0], a[1]], [pointerLL.lng, pointerLL.lat], [b[0], b[1]]];
+  let leg;
+  try {
+    leg = await brouterRoute(points, pid, avoid, options);
+  } catch (e) {
+    if (e.kind === "cancelled" || !avoid.length) throw e;
+    // the blocks made this drag unroutable — honour the drag, drop the blocks
+    leg = await brouterRoute(points, pid, null, options);
+  }
+  return {
+    lo: span.lo, hi: span.hi, a: a, b: b, leg: leg, pid: pid, avoid: avoid, keep: keep,
+    via: closestPointOnLine(routeCoords(leg), pointerLL),
+  };
+}
+
+const SNAP_PAUSE_MS = 160;   // how long the pointer rests before the drag snaps
+const DRAG_MIN_M = 30;       // shorter moves are taps, not reshapes
+const GHOST_FREE = { radius: 7, color: "#e2571b", fillColor: "#fff", fillOpacity: 1, weight: 3, dashArray: "3 3" };
+const GHOST_SNAPPED = { radius: 7, color: "#e2571b", fillColor: "#e2571b", fillOpacity: 1, weight: 3, dashArray: null };
+const GHOST_UNROUTABLE = { radius: 7, color: "#a33217", fillColor: "#fff", fillOpacity: 1, weight: 3, dashArray: "3 3" };
+let routeDrag = null;        // the drag in progress, if any
+
+function enableRouteDragging(feature) {
+  if (!S.routeLayer) return;
+  // a fat invisible line makes the route easy to grab on a phone
+  const grab = L.geoJSON(feature, {
+    style: { color: "#000", weight: 22, opacity: 0, lineCap: "round", className: "route-grab" },
+    interactive: true,
+  }).addTo(S.routeLayer);
+  // Pointer events, not Leaflet's mouse events: the map never fires touch
+  // events, so a finger on the route would pan the map instead of dragging.
+  grab.eachLayer((line) => {
+    const el = line.getElement();
+    if (el) el.addEventListener("pointerdown", startRouteDrag);
+  });
+}
+
+function startRouteDrag(ev) {
+  if (S.busy || routeDrag || !S.lastRoute || !ev.isPrimary) return;
+  if (ev.pointerType === "mouse" && ev.button !== 0) return;
+  // keep Leaflet from also starting a pan, and the browser from sending the
+  // compatibility mouse events
+  ev.preventDefault();
+  ev.stopPropagation();
+  map.dragging.disable();
+
+  const startLL = map.mouseEventToLatLng(ev);
+  const base = {
+    feature: S.lastRoute.feature,
+    spec: S.lastRoute.spec,
+    coords: routeCoords(S.lastRoute.feature),
+    generation: S.plotSeq,
+  };
+  const grabIndex = nearestRouteIndex(base.coords, startLL).index;
+  const layer = L.layerGroup().addTo(map);
+  const drag = routeDrag = {
+    base: base,
+    grabIndex: grabIndex,
+    seq: legIndexAt(base.coords, grabIndex, base.spec),
+    pointerId: ev.pointerId,
+    startLL: startLL,
+    pointer: startLL,
+    layer: layer,
+    preview: L.polyline([], {
+      color: "#e2571b", weight: 4, opacity: .9, dashArray: "6 6", interactive: false,
+    }).addTo(layer),
+    ghost: L.circleMarker(startLL, Object.assign({ interactive: false }, GHOST_FREE)).addTo(layer),
+    plan: null,     // { pointer, controller, promise } for the latest snap request
+    timer: null,
+  };
+
+  const move = (e) => {
+    if (e.pointerId !== drag.pointerId) return;
+    drag.pointer = map.mouseEventToLatLng(e);
+    drag.ghost.setLatLng(drag.pointer).setStyle(GHOST_FREE);
+    drag.preview.setStyle({ opacity: .35 });
+    clearTimeout(drag.timer);
+    drag.timer = setTimeout(() => requestSnap(drag), SNAP_PAUSE_MS);
+  };
+  const end = (e) => {
+    if (e.pointerId !== drag.pointerId) return;
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", end);
+    window.removeEventListener("pointercancel", end);
+    clearTimeout(drag.timer);
+    map.dragging.enable();
+    routeDrag = null;
+    const pointer = drag.pointer;
+    const reused = drag.plan && drag.plan.pointer === pointer ? drag.plan : null;
+    if (drag.plan && !reused) drag.plan.controller.abort();
+    if (e.type === "pointercancel" || dragMetres(drag.startLL, pointer) < DRAG_MIN_M) {
+      if (reused) reused.controller.abort();
+      map.removeLayer(layer);
+      return;
+    }
+    // The release lands a click on the map; it must not drop a pending
+    // waypoint or area there.
+    const swallow = (c) => { c.stopPropagation(); c.preventDefault(); };
+    map.getContainer().addEventListener("click", swallow, { capture: true, once: true });
+    setTimeout(() => map.getContainer().removeEventListener("click", swallow, { capture: true }), 0);
+    finishReshape(drag.base,
+      reused ? reused.promise : planReshape(drag.base, drag.grabIndex, pointer),
+      drag.seq, layer);
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", end);
+  window.addEventListener("pointercancel", end);
+}
+
+function dragMetres(a, b) {
+  return Math.hypot((a.lng - b.lng) * 88000, (a.lat - b.lat) * 111320);
+}
+
+/* The pointer has rested: route through it and snap the ghost onto the way
+   the route will actually take, with the new stretch drawn as a preview. */
+function requestSnap(drag) {
+  if (routeDrag !== drag || drag.base.generation !== S.plotSeq) return;
+  const pointer = drag.pointer;
+  if (drag.plan && drag.plan.pointer === pointer) return;
+  if (drag.plan) drag.plan.controller.abort();
+  drag.plan = null;
+  if (dragMetres(drag.startLL, pointer) < DRAG_MIN_M) return;
+  const controller = new AbortController();
+  const plan = drag.plan = {
+    pointer: pointer,
+    controller: controller,
+    promise: planReshape(drag.base, drag.grabIndex, pointer, controller.signal),
+  };
+  plan.promise.then((p) => {
+    if (drag.plan !== plan) return;
+    const current = drag.pointer === pointer;
+    drag.preview.setLatLngs(routeCoords(p.leg).map((c) => [c[1], c[0]]))
+      .setStyle({ opacity: current ? .9 : .35 });
+    if (current) drag.ghost.setLatLng(p.via).setStyle(GHOST_SNAPPED);
+  }, (e) => {
+    if (drag.plan !== plan || e.kind === "cancelled") return;
+    drag.preview.setLatLngs([]);
+    if (drag.pointer === pointer) drag.ghost.setStyle(GHOST_UNROUTABLE);
+  });
+}
+
+/* Commit a drop: wait for its plan (usually the preview already on screen),
+   then splice the new stretch in. */
+async function finishReshape(base, planPromise, seq, layer) {
   const go = $("go");
+  S.busy = true;
   go.disabled = true; go.textContent = "Reshaping…";
   showStatus("info", "Rerouting just that section…");
   try {
-    const pid = await getProfileId(spec.vehicle, spec.trails, spec.flat, false);
-    if (generation !== S.plotSeq) return;
-    const a = coords[lo], b = coords[hi];
-    // Honour retraces already removed: without these the new leg can be routed
-    // straight back down ground the user just trimmed, recreating the detour
-    // and — on a loop — folding it into an out-and-back.
-    const keep = [spec.start].concat(spec.vias || []).concat(spec.end ? [spec.end] : []).concat([dropLL]);
-    const avoid = (S.avoidNogos || []).filter((g) => !keep.some((p) =>
-      Math.hypot((g.lng - p.lng) * 88000, (g.lat - p.lat) * 111320) < 150));
-    let leg;
-    try {
-      leg = await brouterRoute([[a[0], a[1]], [dropLL.lng, dropLL.lat], [b[0], b[1]]], pid, avoid);
-    } catch (e) {
-      if (generation !== S.plotSeq) return;
-      // the blocks made this drag unroutable — honour the drag, drop the blocks
-      leg = await brouterRoute([[a[0], a[1]], [dropLL.lng, dropLL.lat], [b[0], b[1]]], pid);
-    }
-    if (generation !== S.plotSeq) return;
-
-    // splice: everything before the span + the new leg + everything after
-    const merged = coords.slice(0, lo).concat(routeCoords(leg)).concat(coords.slice(hi + 1));
-    let feature = await rebuildFeature(
-      merged, oldFeature, leg, coords.slice(lo, hi + 1));
-    if (generation !== S.plotSeq) return;
-
-    // A drag must not undo trimming. If the new leg doubles back — usually
-    // because it runs out and returns along the same corridor — try again with
-    // that corridor blocked, and refuse the drag if it still does.
-    // Tolerate a little new doubling back — pulling a route to a dead-end lane
-    // legitimately adds some — but not a leg that folds back on itself.
-    const beforePct = retracing(oldFeature).pct;
-    const TOLERANCE = 8;
-    if (retracing(feature).pct > beforePct + TOLERANCE) {
-      const legBlocks = corridorNogos(routeCoords(leg), keep).slice(0, 24);
-      let better = null;
-      try {
-        const leg2 = await brouterRoute(
-          [[a[0], a[1]], [dropLL.lng, dropLL.lat], [b[0], b[1]]], pid, avoid.concat(legBlocks));
-        if (generation !== S.plotSeq) return;
-        const merged2 = coords.slice(0, lo).concat(routeCoords(leg2)).concat(coords.slice(hi + 1));
-        const cand = await rebuildFeature(
-          merged2, oldFeature, leg2, coords.slice(lo, hi + 1));
-        if (generation !== S.plotSeq) return;
-        if (retracing(cand).pct < retracing(feature).pct) better = cand;
-      } catch (e) {
-        if (generation !== S.plotSeq) return;
-      }
-      if (better) feature = better;
-      // only refuse when it is still badly doubled back
-      if (retracing(feature).pct > beforePct + TOLERANCE * 2) {
-        showStatus("err", "Routing through there would double the route back on itself — try a different spot.");
-        return;
-      }
-    }
-
-    // Pin the waypoint where the route actually passes, not where the finger
-    // landed. Storing the raw drop point leaves the waypoint off the route
-    // (measured: 327 m away), and every later edit re-routes through that
-    // off-route point instead of following the drawn line.
-    const onRoute = nearestRouteIndex(routeCoords(feature), dropLL);
-    const snapped = onRoute.metres < 400
-      ? L.latLng(routeCoords(feature)[onRoute.index][1], routeCoords(feature)[onRoute.index][0])
-      : dropLL;
-    addVia(snapped, seq);
-    const newSpec = Object.assign({}, spec, {
-      vias: orderedVias(spec.start).map((l) => L.latLng(l.lat, l.lng)),
-    });
-    drawRoute(feature, null, newSpec);
-    PLANROUTE_USAGE.routeGenerated(feature);
+    const plan = await planPromise;
+    if (base.generation !== S.plotSeq) return;
+    await commitReshape(base, plan, seq);
   } catch (e) {
-    if (generation === S.plotSeq) {
+    if (base.generation === S.plotSeq) {
       showStatus("err", "Can't route through there — the route is unchanged.");
     }
   } finally {
-    if (generation === S.plotSeq) {
+    map.removeLayer(layer);
+    if (base.generation === S.plotSeq) {
       S.busy = false;
       go.disabled = false; go.textContent = "Find routes ›";
     }
   }
+}
+
+/* Reshape only the stretch you grabbed: keep the route either side, re-route
+   the span between the two nearest anchors through the dropped point, and
+   splice it back in. The rest of the route is untouched — no re-planning, no
+   new random loop, nothing else moves. */
+async function commitReshape(base, plan, seq) {
+  const oldFeature = base.feature, spec = base.spec, coords = base.coords;
+  const lo = plan.lo, hi = plan.hi, a = plan.a, b = plan.b;
+
+  // splice: everything before the span + the new leg + everything after
+  const merged = coords.slice(0, lo).concat(routeCoords(plan.leg)).concat(coords.slice(hi + 1));
+  let leg = plan.leg;
+  let feature = await rebuildFeature(
+    merged, oldFeature, leg, coords.slice(lo, hi + 1));
+  if (base.generation !== S.plotSeq) return;
+
+  // A drag must not undo trimming. If the new leg doubles back — usually
+  // because it runs out and returns along the same corridor — try again with
+  // that corridor blocked, and refuse the drag if it still does.
+  // Tolerate a little new doubling back — pulling a route to a dead-end lane
+  // legitimately adds some — but not a leg that folds back on itself.
+  const beforePct = retracing(oldFeature).pct;
+  const TOLERANCE = 8;
+  if (retracing(feature).pct > beforePct + TOLERANCE) {
+    const legBlocks = corridorNogos(routeCoords(leg), plan.keep).slice(0, 24);
+    try {
+      const leg2 = await brouterRoute(
+        [[a[0], a[1]], [plan.via.lng, plan.via.lat], [b[0], b[1]]], plan.pid,
+        plan.avoid.concat(legBlocks));
+      if (base.generation !== S.plotSeq) return;
+      const merged2 = coords.slice(0, lo).concat(routeCoords(leg2)).concat(coords.slice(hi + 1));
+      const cand = await rebuildFeature(
+        merged2, oldFeature, leg2, coords.slice(lo, hi + 1));
+      if (base.generation !== S.plotSeq) return;
+      if (retracing(cand).pct < retracing(feature).pct) { feature = cand; leg = leg2; }
+    } catch (e) {
+      if (base.generation !== S.plotSeq) return;
+    }
+    // only refuse when it is still badly doubled back
+    if (retracing(feature).pct > beforePct + TOLERANCE * 2) {
+      showStatus("err", "Routing through there would double the route back on itself — try a different spot.");
+      return;
+    }
+  }
+
+  // Pin the waypoint where the route actually passes, not where the finger
+  // landed. Storing the raw drop point leaves the waypoint off the route
+  // (measured: 327 m away), and every later edit re-routes through that
+  // off-route point instead of following the drawn line.
+  addVia(closestPointOnLine(routeCoords(leg), plan.via), seq);
+  const newSpec = Object.assign({}, spec, {
+    vias: orderedVias(spec.start).map((l) => L.latLng(l.lat, l.lng)),
+  });
+  drawRoute(feature, null, newSpec);
+  PLANROUTE_USAGE.routeGenerated(feature);
 }
 
 /* Rebuild a route feature from spliced coordinates, adjusting the totals by
@@ -7701,7 +7821,7 @@ function renderRoute(feature, spec, interactive) {
   const routeRetrace = retracing(feature);
   if (interactive) {
     // The grab line goes down first so retrace markers remain tappable.
-    enableRouteDragging(feature, spec);
+    enableRouteDragging(feature);
     if (routeRetrace.pct > 1) {
       const seen = new Set();
       routeRetrace.spurs.forEach((s) => {
@@ -7737,7 +7857,7 @@ function renderRoute(feature, spec, interactive) {
   $("review-step-title").textContent =
     interactive ? "Review and adjust" : "Compare this route";
   $("review-step-help").textContent = interactive
-    ? "Drag the route to reshape it. Tap retraced sections to remove detours."
+    ? "Drag the route to reshape it; it snaps to the nearest track. Tap retraced sections to remove detours."
     : "Check the distance, terrain evidence, and elevation before choosing it.";
   $("results").classList.add("show");
   $("results").classList.toggle("preview", !interactive);
