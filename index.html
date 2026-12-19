@@ -1366,7 +1366,8 @@
         <p class="about-copy">
           Public PlanRoute keeps personal library data in this browser.
           Geoapify handles typed place searches. BRouter provides routes and
-          the map-tag evidence shown for freshly routed geometry.
+          the map-tag evidence shown for freshly routed geometry. OpenFreeMap
+          provides the mapped paths and roads a dragged route snaps to.
         </p>
         <p class="about-copy">
           Place searches send the submitted text and visible map area to
@@ -1376,8 +1377,10 @@
           radii used as avoid areas, and routing-profile data to BRouter; its
           privacy policy says request logs and route coordinates are kept for
           two weeks, plus up to ten days in backups. Map providers receive the
-          viewed tile coordinates; map, font, and code providers receive
-          ordinary web request data such as an IP address.
+          viewed tile coordinates, and dragging a route sends OpenFreeMap the
+          coordinates of the tiles around the dragged point; map, font, and
+          code providers receive ordinary web request data such as an IP
+          address.
           PlanRoute uses GoatCounter to count aggregate visits, generated
           routes, and GPX exports. It sends no coordinates, place searches,
           route geometry, personal library data, query string, referrer, or
@@ -1394,7 +1397,8 @@
              rel="noopener">BRouter privacy policy</a>.
         </p>
         <p class="about-copy">
-          Maps use OpenStreetMap or OpenTopoMap tiles. These providers are
+          Maps use OpenStreetMap or OpenTopoMap tiles, and route dragging uses
+          OpenFreeMap vector tiles. These providers are
           best effort: quotas, browser access, response formats, and
           availability can change. Route evidence describes available map
           tags for the exact visible geometry, not current conditions, legal
@@ -1411,7 +1415,14 @@
           <a href="https://opentopomap.org" target="_blank"
              rel="noopener">OpenTopoMap</a>
           (<a href="https://creativecommons.org/licenses/by-sa/3.0/"
-              target="_blank" rel="noopener">CC-BY-SA</a>).
+              target="_blank" rel="noopener">CC-BY-SA</a>).<br>
+          Drag snapping:
+          <a href="https://openfreemap.org" target="_blank"
+             rel="noopener">OpenFreeMap</a> &copy;
+          <a href="https://www.openmaptiles.org/" target="_blank"
+             rel="noopener">OpenMapTiles</a>, data from
+          <a href="https://www.openstreetmap.org/copyright" target="_blank"
+             rel="noopener">OpenStreetMap</a>.
         </p>
         <p class="about-copy">
           Found a useful route, missing map data, or a problem?
@@ -1680,18 +1691,20 @@ function clearPoint(which) {
 }
 
 /* ---------------- waypoints (must-pass points) ---------------- */
-function addVia(ll, seq) {
+function addVia(ll, seq, fromDrag) {
   if (S.vias.length >= 8) return showStatus("err", "That's the most waypoints a route can take.");
   const marker = L.marker(ll, { icon: viaIcon, draggable: true }).addTo(map);
   // seq pins this waypoint to a position in the route; waypoints dropped on
-  // the map have none and get angle-sorted instead (see orderedVias)
-  const entry = { ll: ll, marker: marker, seq: seq == null ? null : seq };
+  // the map have none and get angle-sorted instead (see orderedVias).
+  // fromDrag marks one a route drag created: Find routes plans without it.
+  const entry = { ll: ll, marker: marker, seq: seq == null ? null : seq, fromDrag: !!fromDrag };
   // Leaflet fires `click` right after `dragend`, so a drag would otherwise pop
   // the remove menu the moment you let go of the waypoint.
   let draggedAt = 0;
   marker.on("dragend", () => {
     draggedAt = performance.now();
     entry.ll = marker.getLatLng();
+    entry.fromDrag = false;   // placed by hand now, so it is the user's waypoint
     renderWps();
   });
   marker.on("click", (e) => {
@@ -1749,6 +1762,18 @@ function orderedVias(startLL) {
   const out = loose.slice();
   pinned.forEach((v) => out.splice(Math.min(v.seq, out.length), 0, v));
   return out.map((v) => v.ll);
+}
+
+/* Waypoint copies for a route spec, in travel order. One a route drag created
+   keeps `fromDrag`, so a route restored from the spec marks it again. Saving
+   writes lat and lng only. */
+function specVias(startLL) {
+  return orderedVias(startLL).map((ll) => {
+    const copy = L.latLng(ll.lat, ll.lng);
+    const entry = S.vias.find((v) => v.ll === ll);
+    if (entry && entry.fromDrag) copy.fromDrag = true;
+    return copy;
+  });
 }
 function updatePlannerSteps() {
   $("step-find-state").textContent = S.lastRoute ? "route ready" : "";
@@ -6564,7 +6589,7 @@ async function sizeLoop(profileId, targetM, extraNogos, options) {
     usable.push(c);
   };
 
-  let r = targetM / (2 * Math.PI);
+  let r = options.radius || targetM / (2 * Math.PI);
   let sized = null;
   // A bounded candidate lane reserves one attempt for untangling. The existing
   // single-result flow keeps its four sizing passes and four repair passes.
@@ -6754,7 +6779,7 @@ function applyRouteSpec(spec) {
   if (spec.mode === "dest" && spec.end) setEnd(L.latLng(spec.end.lat, spec.end.lng));
   else clearPoint("end");
   clearVias();
-  (spec.vias || []).forEach((v, index) => addVia(L.latLng(v.lat, v.lng), index));
+  (spec.vias || []).forEach((v, index) => addVia(L.latLng(v.lat, v.lng), index, v.fromDrag));
   updateSettingsSummary();
 }
 
@@ -6856,6 +6881,17 @@ async function searchLoopCandidates(session, targetM) {
   let refreshedProfile = false;
   let bearing = Math.random() * 360;
   const covered = [];
+  // On trails a loop runs well over its circle's circumference (14–17 km for
+  // a 10 km target in Monsanto), so the circle guess missed the ±25% window
+  // in every direction and the budget ran out after one or two routes. Each
+  // direction after the first starts from the length-to-radius ratio the
+  // earlier attempts measured.
+  const stretch = [];
+  const learnedRadius = () => {
+    if (!stretch.length) return undefined;
+    const sorted = stretch.slice().sort((x, y) => x - y);
+    return targetM / sorted[sorted.length >> 1];
+  };
 
   try {
     profileId = await getProfileId(
@@ -6876,6 +6912,7 @@ async function searchLoopCandidates(session, targetM) {
           await sizeLoop(profileId, targetM, null, {
             start: session.spec.start,
             bearing: bearing,
+            radius: learnedRadius(),
             allowRetrace: session.spec.allowRetrace,
             maxRequests: laneAllowance,
             routeOptions: routeOptions,
@@ -6885,6 +6922,7 @@ async function searchLoopCandidates(session, targetM) {
             },
             onAttempt: (analysis) => {
               if (!candidateSessionIsCurrent(session)) return false;
+              if (analysis.radius > 0) stretch.push(analysis.dist / analysis.radius);
               if (!candidateIsViable(analysis.stats, analysis.retrace.pct,
                   targetM, session.spec.allowRetrace)) return false;
               const candidate = candidateMetadata(analysis.feature, session.spec, analysis);
@@ -7012,7 +7050,11 @@ async function plot() {
   if (S.mode === "dest" && !S.end) return showStatus("err", "Set a destination — click the map a second time.");
   if (S.busy) return;
 
-  const rawVias = orderedVias(S.start).map((ll) => L.latLng(ll.lat, ll.lng));
+  // Waypoints a route drag created shaped the route on screen, not the
+  // request: Find routes plans without them, so a loop gets its candidate
+  // board again. "Keep current route" restores them with that route.
+  S.vias.filter((v) => v.fromDrag).forEach((v) => removeVia(S.vias.indexOf(v)));
+  const rawVias = specVias(S.start);
   const targetM = Number($("dist").value) * 1000;
   const spec = {
     mode: S.mode, vehicle: S.vehicle,
@@ -7042,7 +7084,9 @@ async function plot() {
     const session = {
       seq: ++S.plotSeq,
       controller: new AbortController(),
-      budget: { remaining: 8 },
+      // 8 found three loops in only some searches: the first try in each
+      // direction usually misses the distance window (user-approved raise).
+      budget: { remaining: 12 },
       spec: spec,
       baseline: S.lastRoute ? {
         route: S.lastRoute,
@@ -7063,15 +7107,7 @@ async function plot() {
     await plotSingleRoute(spec, targetM, seq);
   } catch (err) {
     if (seq !== S.plotSeq) return;
-    const dragged = S.vias.filter((v) => v.seq != null);
-    if (dragged.length && S.lastRoute) {
-      const last = dragged[dragged.length - 1];
-      removeVia(S.vias.indexOf(last));
-      restoreActiveSnapshot(S.lastRoute);
-      showStatus("err", "Can't route through there — the previous route is unchanged.");
-    } else {
-      showStatus("err", err.message);
-    }
+    showStatus("err", err.message);
   } finally {
     if (seq === S.plotSeq) finishCandidateControls();
   }
@@ -7274,22 +7310,24 @@ function nearestRouteIndex(coords, ll, startIndex) {
   return { index: bestI, metres: best };
 }
 
-/* The point on a line closest to `ll`, on a local flat projection — accurate
-   over the few hundred metres a drag spans. Snapping to vertices only would
-   jump to the nearest bend on a long straight track. */
+/* The point on a line of [lng, lat] pairs closest to `ll`, and how far away it
+   is, on a local flat projection — accurate over the few hundred metres a drag
+   spans. Snapping to vertices only would jump to the nearest bend on a long
+   straight track. */
 function closestPointOnLine(coords, ll) {
   const kx = 111320 * Math.cos(ll.lat * Math.PI / 180), ky = 111320;
-  let best = Infinity, out = null;
+  let best = Infinity, px = 0, py = 0;
   for (let i = 1; i < coords.length; i++) {
     const ax = (coords[i - 1][0] - ll.lng) * kx, ay = (coords[i - 1][1] - ll.lat) * ky;
     const dx = (coords[i][0] - ll.lng) * kx - ax, dy = (coords[i][1] - ll.lat) * ky - ay;
     const len2 = dx * dx + dy * dy;
     const t = len2 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
-    const px = ax + t * dx, py = ay + t * dy;
-    const d = Math.hypot(px, py);
-    if (d < best) { best = d; out = L.latLng(ll.lat + py / ky, ll.lng + px / kx); }
+    const x = ax + t * dx, y = ay + t * dy;
+    const d = Math.hypot(x, y);
+    if (d < best) { best = d; px = x; py = y; }
   }
-  return out;
+  return best === Infinity ? null
+    : { ll: L.latLng(ll.lat + py / ky, ll.lng + px / kx), metres: best };
 }
 
 /* Which stretch of the route a drag re-routes: the span between the two fixed
@@ -7355,24 +7393,307 @@ async function planReshape(base, grabIndex, pointerLL, signal) {
   const options = { signal: signal };
   const pid = await getProfileId(spec.vehicle, spec.trails, spec.flat, false, options);
   const points = [[a[0], a[1]], [pointerLL.lng, pointerLL.lat], [b[0], b[1]]];
-  let leg;
+  let leg, blocks = avoid;
   try {
     leg = await brouterRoute(points, pid, avoid, options);
   } catch (e) {
     if (e.kind === "cancelled" || !avoid.length) throw e;
     // the blocks made this drag unroutable — honour the drag, drop the blocks
+    blocks = [];
     leg = await brouterRoute(points, pid, null, options);
   }
+  leg = await passThroughHandle(leg, points, pid, blocks, options);
   return {
     lo: span.lo, hi: span.hi, a: a, b: b, leg: leg, pid: pid, avoid: avoid, keep: keep,
-    via: closestPointOnLine(routeCoords(leg), pointerLL),
+    via: closestPointOnLine(routeCoords(leg), pointerLL).ll,
   };
 }
 
-const SNAP_PAUSE_MS = 160;   // how long the pointer rests before the drag snaps
-const DRAG_MIN_M = 30;       // shorter moves are taps, not reshapes
+/* ---------------- live way snapping ----------------
+   While the route is dragged, the handle sticks to the nearest mapped way the
+   route's profile can use, on every frame. brouter.de takes 2–6 s a request,
+   far too slow to follow a finger, so the ways come from OpenFreeMap's
+   OpenMapTiles vector tiles instead: zoom 14 (about 2 km square, ~90 KB),
+   cached by the browser and decoded here in a few milliseconds. Snapping only
+   decides where the handle rests. BRouter still routes through that point,
+   and because it lies on a way the profile can use, BRouter follows that way. */
+const WAY_TILEJSON = "https://tiles.openfreemap.org/planet";
+const WAY_TILE_HOST = "tiles.openfreemap.org";
+const WAY_Z = 14;
+const WAY_MIN_MAP_ZOOM = 12;   // below this a fingertip covers too much ground to snap
+const WAY_TILE_LIMIT = 48;     // decoded tiles kept in memory
+const WAY_RETRY_MS = 30000;    // a failed tile or index is retried after this
+const WAY_PREFETCH_M = 1000;   // tiles loaded around the grab before the pointer moves
+const WAY_SNAP_PX = { mouse: 18, pen: 24, touch: 32 };
+const wayTiles = new Map();    // "x/y" -> { lines, promise }; insertion order = least recently used first
+let wayTemplate = null;        // promise of the current, versioned tile URL template
+
+function wayTileTemplate() {
+  if (wayTemplate) return wayTemplate;
+  const pending = wayTemplate = fetch(WAY_TILEJSON)
+    .then((res) => res.ok ? res.json() : Promise.reject(new Error("TileJSON " + res.status)))
+    .then((json) => {
+      const template = json && Array.isArray(json.tiles) ? json.tiles[0] : null;
+      if (typeof template !== "string" || !/\{z\}/.test(template)
+          || !/\{x\}/.test(template) || !/\{y\}/.test(template)
+          || new URL(template.replace(/[{}]/g, "")).host !== WAY_TILE_HOST) {
+        throw new Error("Unexpected OpenFreeMap TileJSON");
+      }
+      return template;
+    });
+  pending.catch(() => setTimeout(() => {
+    if (wayTemplate === pending) wayTemplate = null;
+  }, WAY_RETRY_MS));
+  return pending;
+}
+
+/* Just enough of the Mapbox Vector Tile format (protobuf) to read the line
+   geometry and class of the `transportation` layer, as [lng, lat] lines. */
+function decodeWayTile(buf, tileX, tileY) {
+  const utf8 = new TextDecoder();
+  let pos = 0;
+  const varint = () => {
+    let value = 0, scale = 1, byte;
+    do {
+      byte = buf[pos++];
+      value += (byte & 0x7f) * scale;
+      scale *= 128;
+    } while (byte & 0x80);
+    return value;
+  };
+  const skip = (wire) => {
+    if (wire === 0) varint();
+    else if (wire === 1) pos += 8;
+    else if (wire === 2) pos += varint();
+    else if (wire === 5) pos += 4;
+    else throw new Error("Unsupported protobuf wire type " + wire);
+  };
+  const text = (start, end) => utf8.decode(buf.subarray(start, end));
+  const zigzag = (n) => (n >>> 1) ^ -(n & 1);
+  const world = 2 ** WAY_Z;
+  const lines = [];
+
+  while (pos < buf.length) {
+    const tag = varint();
+    if (tag !== 26) { skip(tag & 7); continue; }   // field 3 (layers), length-delimited
+    const layerEnd = varint() + pos;
+    let name = "", extent = 4096;
+    const keyRanges = [], valueRanges = [], featureRanges = [];
+    while (pos < layerEnd) {
+      const t = varint(), field = t >>> 3;
+      if (field === 1 || field === 2 || field === 3 || field === 4) {
+        const end = varint() + pos;
+        if (field === 1) name = text(pos, end);
+        else (field === 2 ? featureRanges : field === 3 ? keyRanges : valueRanges).push(pos, end);
+        pos = end;
+      } else if (field === 5) {
+        extent = varint();
+      } else {
+        skip(t & 7);
+      }
+    }
+    if (name !== "transportation") continue;
+
+    const keys = [];
+    for (let i = 0; i < keyRanges.length; i += 2) keys.push(text(keyRanges[i], keyRanges[i + 1]));
+    const values = [];
+    for (let i = 0; i < valueRanges.length; i += 2) {
+      let value = null;
+      pos = valueRanges[i];
+      while (pos < valueRanges[i + 1]) {
+        const t = varint();
+        if (t === 10) { const end = varint() + pos; value = text(pos, end); pos = end; }   // string_value
+        else skip(t & 7);
+      }
+      values.push(value);
+    }
+
+    for (let f = 0; f < featureRanges.length; f += 2) {
+      pos = featureRanges[f];
+      let type = 0, cls = null, geomStart = -1, geomEnd = -1;
+      while (pos < featureRanges[f + 1]) {
+        const t = varint(), field = t >>> 3;
+        if (field === 2) {
+          const end = varint() + pos;
+          while (pos < end) {
+            const key = keys[varint()], value = values[varint()];
+            if (key === "class") cls = value;
+          }
+        } else if (field === 3) {
+          type = varint();
+        } else if (field === 4) {
+          geomEnd = varint() + pos;
+          geomStart = pos;
+          pos = geomEnd;
+        } else {
+          skip(t & 7);
+        }
+      }
+      if (type !== 2 || !cls || geomStart < 0) continue;   // 2 = LINESTRING
+
+      pos = geomStart;
+      let x = 0, y = 0, line = null;
+      while (pos < geomEnd) {
+        const command = varint(), id = command & 7, count = command >>> 3;
+        if (id !== 1 && id !== 2) continue;                  // ClosePath carries no points
+        for (let i = 0; i < count; i++) {
+          x += zigzag(varint());
+          y += zigzag(varint());
+          if (id === 1) {
+            line = { cls: cls, pts: [], minLng: Infinity, minLat: Infinity, maxLng: -Infinity, maxLat: -Infinity };
+            lines.push(line);
+          }
+          const px = (tileX + x / extent) / world, py = (tileY + y / extent) / world;
+          const lng = px * 360 - 180;
+          const lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * py))) * 180 / Math.PI;
+          line.pts.push([lng, lat]);
+          if (lng < line.minLng) line.minLng = lng;
+          if (lng > line.maxLng) line.maxLng = lng;
+          if (lat < line.minLat) line.minLat = lat;
+          if (lat > line.maxLat) line.maxLat = lat;
+        }
+      }
+    }
+    pos = layerEnd;
+  }
+  return lines.filter((line) => line.pts.length > 1);
+}
+
+function loadWayTile(x, y) {
+  const key = x + "/" + y;
+  let entry = wayTiles.get(key);
+  if (entry) {
+    wayTiles.delete(key);   // most recently used goes last
+    wayTiles.set(key, entry);
+    return entry;
+  }
+  entry = { lines: null, promise: null };
+  wayTiles.set(key, entry);
+  if (wayTiles.size > WAY_TILE_LIMIT) wayTiles.delete(wayTiles.keys().next().value);
+  entry.promise = wayTileTemplate()
+    .then((template) => fetch(template.replace("{z}", WAY_Z).replace("{x}", x).replace("{y}", y)))
+    .then((res) => res.ok ? res.arrayBuffer() : Promise.reject(new Error("Tile " + res.status)))
+    .then((buf) => { entry.lines = decodeWayTile(new Uint8Array(buf), x, y); });
+  entry.promise.catch(() => setTimeout(() => {
+    if (wayTiles.get(key) === entry) wayTiles.delete(key);
+  }, WAY_RETRY_MS));
+  return entry;
+}
+
+/* Every zoom-14 tile within `radiusM` of `ll`, loading the missing ones. */
+function wayTilesAround(ll, radiusM) {
+  const n = 2 ** WAY_Z;
+  const tileX = (lng) => Math.floor((lng + 180) / 360 * n);
+  const tileY = (lat) => Math.min(n - 1, Math.max(0, Math.floor(
+    (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) / 2 * n)));
+  const dLng = radiusM / (111320 * Math.cos(ll.lat * Math.PI / 180)), dLat = radiusM / 111320;
+  const entries = [];
+  for (let x = tileX(ll.lng - dLng); x <= tileX(ll.lng + dLng); x++) {
+    for (let y = tileY(ll.lat + dLat); y <= tileY(ll.lat - dLat); y++) {
+      entries.push(loadWayTile(((x % n) + n) % n, y));
+    }
+  }
+  return entries;
+}
+
+/* How strongly each OpenMapTiles way class attracts the handle for this route,
+   mirroring which highways its BRouter profile allows. A weight scales the
+   distance, so with "avoid car roads" a trail wins over a road unless the road
+   is about twice as close. Classes not listed are never snapped to. */
+function wayWeights(spec) {
+  const foot = spec.vehicle === "foot";
+  const roadWeight = spec.trails ? 2 : 1;
+  const weights = new Map((foot ? ["path", "track"] : ["track"]).map((cls) => [cls, 1]));
+  ["minor", "service", "tertiary", "secondary", "primary"]
+    .concat(foot ? [] : ["trunk"])
+    .concat(foot || spec.trails ? [] : ["motorway"])
+    .forEach((cls) => weights.set(cls, roadWeight));
+  return weights;
+}
+
+/* The closest point on a usable, already loaded way within `radiusM` of `ll`. */
+function snapToWay(ll, radiusM, weights, entries) {
+  const dLng = radiusM / (111320 * Math.cos(ll.lat * Math.PI / 180)), dLat = radiusM / 111320;
+  let bestScore = Infinity, best = null;
+  entries.forEach((entry) => {
+    if (!entry.lines) return;
+    entry.lines.forEach((line) => {
+      const weight = weights.get(line.cls);
+      if (!weight || line.minLng > ll.lng + dLng || line.maxLng < ll.lng - dLng
+          || line.minLat > ll.lat + dLat || line.maxLat < ll.lat - dLat) return;
+      const hit = closestPointOnLine(line.pts, ll);
+      if (hit.metres <= radiusM && hit.metres * weight < bestScore) {
+        bestScore = hit.metres * weight;
+        best = { ll: hit.ll, line: line };
+      }
+    });
+  });
+  return best;
+}
+
+/* BRouter routes a -> handle and handle -> b as two independent shortest
+   paths. When the handle sits on a side path, both halves use the same
+   connection and the new stretch runs out to the handle and straight back:
+   an appendix instead of a reshaped loop. Measured on a 10 km loop, three
+   drags each added a 640–780 m out-and-back. So when the handle is the tip of
+   an out-and-back, the way on is routed again with the way in barred, and the
+   route has to pass through the handle. A handle that can only be left the way
+   it was reached is a dead end, and the drag is refused. */
+const APPENDIX_M = 60;     // out-and-back length (both ways) that counts as an appendix
+const BAR_FROM_M = 30;     // the bar starts this far back from the handle, so it stays reachable
+const BAR_R = 15;          // bar circle radius; spaced closer than its diameter so it has no gaps
+const BAR_STEP_M = 25;
+
+function deadEndError() {
+  const e = new Error("That spot is on a dead end — the route would have to come back the same way. Try a spot on a through path.");
+  e.kind = "dead-end";
+  return e;
+}
+
+/* The out-and-back whose tip is the handle, if the leg has one. */
+function appendixAtHandle(coords, handleLL) {
+  const tip = nearestRouteIndex(coords, handleLL).index;
+  const spur = spurRanges(coords).find((s) => s.from <= tip && tip <= s.to && s.len >= APPENDIX_M);
+  return spur ? { spur: spur, tip: tip } : null;
+}
+
+async function passThroughHandle(leg, points, pid, blocks, options) {
+  const handleLL = L.latLng(points[1][1], points[1][0]);
+  const coords = routeCoords(leg);
+  const appendix = appendixAtHandle(coords, handleLL);
+  if (!appendix) return leg;
+
+  // bar the way in, from just short of the handle back to where it branched off
+  const bar = [];
+  for (let i = appendix.tip; i > appendix.spur.from; i--) {
+    const c = coords[i];
+    if (metresBetween(c, points[1]) < BAR_FROM_M
+        || metresBetween(c, points[0]) < BAR_FROM_M + BAR_R
+        || metresBetween(c, points[2]) < BAR_FROM_M + BAR_R) continue;
+    if (bar.length && metresBetween(c, [bar[bar.length - 1].lng, bar[bar.length - 1].lat]) < BAR_STEP_M) continue;
+    bar.push({ lng: c[0], lat: c[1], r: BAR_R });
+    if (bar.length >= 40) break;
+  }
+  if (!bar.length) throw deadEndError();
+
+  // One request at a time: brouter.de is a shared public server. The way on
+  // goes first, since a dead end makes the way in unnecessary.
+  let wayOn;
+  try {
+    wayOn = await brouterRoute([points[1], points[2]], pid, blocks.concat(bar), options);
+  } catch (e) {
+    throw e.kind === "no-path" ? deadEndError() : e;
+  }
+  const wayIn = await brouterRoute([points[0], points[1]], pid, blocks, options);
+  const through = await joinFeatures(wayIn, wayOn);
+  if (appendixAtHandle(routeCoords(through), handleLL)) throw deadEndError();
+  return through;
+}
+
+const PREVIEW_PAUSE_MS = 160;  // how long the handle rests before the new stretch is routed
+const DRAG_MIN_M = 30;         // shorter moves are taps, not reshapes
 const GHOST_FREE = { radius: 7, color: "#e2571b", fillColor: "#fff", fillOpacity: 1, weight: 3, dashArray: "3 3" };
-const GHOST_SNAPPED = { radius: 7, color: "#e2571b", fillColor: "#e2571b", fillOpacity: 1, weight: 3, dashArray: null };
+const GHOST_ON_WAY = { radius: 7, color: "#e2571b", fillColor: "#e2571b", fillOpacity: 1, weight: 3, dashArray: null };
 const GHOST_UNROUTABLE = { radius: 7, color: "#a33217", fillColor: "#fff", fillOpacity: 1, weight: 3, dashArray: "3 3" };
 let routeDrag = null;        // the drag in progress, if any
 
@@ -7415,36 +7736,49 @@ function startRouteDrag(ev) {
     seq: legIndexAt(base.coords, grabIndex, base.spec),
     pointerId: ev.pointerId,
     startLL: startLL,
-    pointer: startLL,
+    pointer: startLL,   // where the finger is
+    target: startLL,    // where the handle rests: on a way when one is close
+    snapPx: WAY_SNAP_PX[ev.pointerType] || WAY_SNAP_PX.touch,
+    weights: wayWeights(base.spec),
+    snappedLine: null,
+    waiting: new Set(), // tiles this drag re-snaps for once they arrive
+    frame: null,
     layer: layer,
+    // the way the handle is riding, so you can see what it snapped to
+    wayLine: L.polyline([], {
+      color: routeNeedsLightOutline() ? "#ffffff" : "#2c5a44",
+      weight: 7, opacity: .6, lineCap: "round", interactive: false,
+    }).addTo(layer),
     preview: L.polyline([], {
       color: "#e2571b", weight: 4, opacity: .9, dashArray: "6 6", interactive: false,
     }).addTo(layer),
     ghost: L.circleMarker(startLL, Object.assign({ interactive: false }, GHOST_FREE)).addTo(layer),
-    plan: null,     // { pointer, controller, promise } for the latest snap request
+    plan: null,         // { target, controller, promise } for the latest preview request
     timer: null,
   };
+  if (map.getZoom() >= WAY_MIN_MAP_ZOOM) wayTilesAround(startLL, WAY_PREFETCH_M);
 
   const move = (e) => {
     if (e.pointerId !== drag.pointerId) return;
     drag.pointer = map.mouseEventToLatLng(e);
-    drag.ghost.setLatLng(drag.pointer).setStyle(GHOST_FREE);
-    drag.preview.setStyle({ opacity: .35 });
-    clearTimeout(drag.timer);
-    drag.timer = setTimeout(() => requestSnap(drag), SNAP_PAUSE_MS);
+    if (drag.frame == null) drag.frame = requestAnimationFrame(() => placeDragHandle(drag));
   };
   const end = (e) => {
     if (e.pointerId !== drag.pointerId) return;
     window.removeEventListener("pointermove", move);
     window.removeEventListener("pointerup", end);
     window.removeEventListener("pointercancel", end);
+    if (drag.frame != null) {
+      cancelAnimationFrame(drag.frame);
+      placeDragHandle(drag);   // settle on the release point, not the last painted frame
+    }
     clearTimeout(drag.timer);
     map.dragging.enable();
     routeDrag = null;
-    const pointer = drag.pointer;
-    const reused = drag.plan && drag.plan.pointer === pointer ? drag.plan : null;
+    const target = drag.target;
+    const reused = drag.plan && drag.plan.target === target ? drag.plan : null;
     if (drag.plan && !reused) drag.plan.controller.abort();
-    if (e.type === "pointercancel" || dragMetres(drag.startLL, pointer) < DRAG_MIN_M) {
+    if (e.type === "pointercancel" || dragMetres(drag.startLL, drag.pointer) < DRAG_MIN_M) {
       if (reused) reused.controller.abort();
       map.removeLayer(layer);
       return;
@@ -7455,7 +7789,7 @@ function startRouteDrag(ev) {
     map.getContainer().addEventListener("click", swallow, { capture: true, once: true });
     setTimeout(() => map.getContainer().removeEventListener("click", swallow, { capture: true }), 0);
     finishReshape(drag.base,
-      reused ? reused.promise : planReshape(drag.base, drag.grabIndex, pointer),
+      reused ? reused.promise : planReshape(drag.base, drag.grabIndex, target),
       drag.seq, layer);
   };
   window.addEventListener("pointermove", move);
@@ -7467,31 +7801,69 @@ function dragMetres(a, b) {
   return Math.hypot((a.lng - b.lng) * 88000, (a.lat - b.lat) * 111320);
 }
 
-/* The pointer has rested: route through it and snap the ghost onto the way
-   the route will actually take, with the new stretch drawn as a preview. */
-function requestSnap(drag) {
-  if (routeDrag !== drag || drag.base.generation !== S.plotSeq) return;
+/* Once per frame: put the handle on the nearest usable way, or under the
+   finger when none is close, and restart the preview timer if it moved. */
+function placeDragHandle(drag) {
+  drag.frame = null;
+  if (routeDrag !== drag) return;
   const pointer = drag.pointer;
-  if (drag.plan && drag.plan.pointer === pointer) return;
+  let snap = null;
+  const zoom = map.getZoom();
+  if (zoom >= WAY_MIN_MAP_ZOOM) {
+    const metresPerPx = 40075016.686 * Math.cos(pointer.lat * Math.PI / 180) / 2 ** (zoom + 8);
+    const radiusM = drag.snapPx * metresPerPx;
+    const entries = wayTilesAround(pointer, radiusM);
+    entries.forEach((entry) => {
+      if (entry.lines || drag.waiting.has(entry)) return;
+      drag.waiting.add(entry);
+      entry.promise.then(() => {
+        if (routeDrag === drag && drag.frame == null) {
+          drag.frame = requestAnimationFrame(() => placeDragHandle(drag));
+        }
+      }, () => {});
+    });
+    snap = snapToWay(pointer, radiusM, drag.weights, entries);
+  }
+
+  const line = snap ? snap.line : null;
+  if (line !== drag.snappedLine) {
+    drag.snappedLine = line;
+    drag.wayLine.setLatLngs(line ? line.pts.map((p) => [p[1], p[0]]) : []);
+  }
+  const target = snap ? snap.ll : pointer;
+  if (dragMetres(drag.target, target) < 1) return;   // sliding off-axis along the same spot
+  drag.target = target;
+  drag.ghost.setLatLng(target).setStyle(snap ? GHOST_ON_WAY : GHOST_FREE);
+  drag.preview.setStyle({ opacity: .35 });
+  clearTimeout(drag.timer);
+  drag.timer = setTimeout(() => requestPreview(drag), PREVIEW_PAUSE_MS);
+}
+
+/* The handle has rested: route the grabbed stretch through it and draw the
+   new stretch as a preview. */
+function requestPreview(drag) {
+  if (routeDrag !== drag || drag.base.generation !== S.plotSeq) return;
+  const target = drag.target;
+  if (drag.plan && drag.plan.target === target) return;
   if (drag.plan) drag.plan.controller.abort();
   drag.plan = null;
-  if (dragMetres(drag.startLL, pointer) < DRAG_MIN_M) return;
+  if (dragMetres(drag.startLL, drag.pointer) < DRAG_MIN_M) return;
   const controller = new AbortController();
   const plan = drag.plan = {
-    pointer: pointer,
+    target: target,
     controller: controller,
-    promise: planReshape(drag.base, drag.grabIndex, pointer, controller.signal),
+    promise: planReshape(drag.base, drag.grabIndex, target, controller.signal),
   };
   plan.promise.then((p) => {
     if (drag.plan !== plan) return;
-    const current = drag.pointer === pointer;
+    const current = drag.target === target;
     drag.preview.setLatLngs(routeCoords(p.leg).map((c) => [c[1], c[0]]))
       .setStyle({ opacity: current ? .9 : .35 });
-    if (current) drag.ghost.setLatLng(p.via).setStyle(GHOST_SNAPPED);
+    if (current) drag.ghost.setLatLng(p.via).setStyle(GHOST_ON_WAY);
   }, (e) => {
     if (drag.plan !== plan || e.kind === "cancelled") return;
     drag.preview.setLatLngs([]);
-    if (drag.pointer === pointer) drag.ghost.setStyle(GHOST_UNROUTABLE);
+    if (drag.target === target) drag.ghost.setStyle(GHOST_UNROUTABLE);
   });
 }
 
@@ -7508,7 +7880,10 @@ async function finishReshape(base, planPromise, seq, layer) {
     await commitReshape(base, plan, seq);
   } catch (e) {
     if (base.generation === S.plotSeq) {
-      showStatus("err", "Can't route through there — the route is unchanged.");
+      // A dead end or an unavailable router is not the spot's fault; say which.
+      showStatus("err", ["dead-end", "network", "timeout", "rate", "server"].includes(e.kind)
+        ? e.message.replace(/([^.!?])$/, "$1.") + " The route is unchanged."
+        : "Can't route through there — the route is unchanged.");
     }
   } finally {
     map.removeLayer(layer);
@@ -7567,9 +7942,9 @@ async function commitReshape(base, plan, seq) {
   // landed. Storing the raw drop point leaves the waypoint off the route
   // (measured: 327 m away), and every later edit re-routes through that
   // off-route point instead of following the drawn line.
-  addVia(closestPointOnLine(routeCoords(leg), plan.via), seq);
+  addVia(closestPointOnLine(routeCoords(leg), plan.via).ll, seq, true);
   const newSpec = Object.assign({}, spec, {
-    vias: orderedVias(spec.start).map((l) => L.latLng(l.lat, l.lng)),
+    vias: specVias(spec.start),
   });
   drawRoute(feature, null, newSpec);
   PLANROUTE_USAGE.routeGenerated(feature);
@@ -7774,7 +8149,7 @@ async function avoidRetrace(atLL) {
       }
     });
     const trimmedSpec = Object.assign({}, spec, {
-      vias: orderedVias(spec.start).map((l) => L.latLng(l.lat, l.lng)),
+      vias: specVias(spec.start),
     });
     drawRoute(feature, "Rerouted: " + Math.round(rt.pct) + "% doubling back down to "
       + Math.round(after) + "%.", trimmedSpec);
@@ -7798,7 +8173,7 @@ function currentRouteSpec(spec) {
     trails: $("opt-avoid").checked, flat: $("opt-flat").checked,
     targetKm: Number($("dist").value),
     start: S.start, end: S.end,
-    vias: orderedVias(S.start).map((ll) => L.latLng(ll.lat, ll.lng)),
+    vias: specVias(S.start),
   };
 }
 
