@@ -754,6 +754,23 @@
   }
   .retrace-dot { cursor: pointer; }
   .leaflet-interactive.route-grab { cursor: grab; touch-action: none; }
+  /* draw mode: one finger draws, so the browser must not pan or scroll */
+  #map.drawing { touch-action: none; }
+  #map.drawing, #map.drawing .leaflet-interactive { cursor: crosshair; }
+  .draw-bar {
+    display: flex; align-items: center; gap: 6px;
+    background: var(--paper);
+    border: 1.5px solid var(--ink);
+    border-radius: 4px;
+    box-shadow: 3px 4px 0 rgba(31,45,28,.3);
+    padding: 6px;
+    font-family: 'IBM Plex Mono', monospace;
+  }
+  .draw-bar-hint { font-size: 11px; color: var(--ink); padding: 0 4px; }
+  .mini-btn[aria-pressed="true"] {
+    color: var(--blaze); border-color: var(--blaze);
+    background: rgba(226,87,27,.08); font-weight: 600;
+  }
   .leaflet-container { font-family: 'IBM Plex Mono', monospace; }
 
   /* long-press / right-click menu on the map */
@@ -1066,7 +1083,7 @@
         <span class="planner-step-number" aria-hidden="true">1</span>
         <div>
           <h2 class="planner-step-title" id="step-start-title">Choose a start</h2>
-          <p class="planner-step-help">Search, use your location, or click the map.</p>
+          <p class="planner-step-help">Search, use your location, click the map, or draw a route.</p>
         </div>
       </header>
     <div class="field" id="locator-field">
@@ -1099,7 +1116,7 @@
         <button class="wp-x" data-clear="end" title="clear">✕</button>
       </div>
       <div id="via-rows"></div>
-      <!-- Four actions, so they wrap onto two rows rather than being crushed
+      <!-- Five actions, so they wrap onto two rows rather than being crushed
            into one: at 390px the old single-line flex row needed 351px in a
            350px box, so every label broke mid-phrase. Location comes first
            because it is now the explicit way to centre the map. Reset is
@@ -1108,6 +1125,7 @@
       <div class="mini-actions">
         <button class="mini-btn primary" id="use-loc">◎ my location</button>
         <button class="mini-btn" id="add-via">+ waypoint</button>
+        <button class="mini-btn" id="draw-route" type="button" aria-pressed="false">✎ draw route</button>
         <!-- lives here, not inside #notes: that section is hidden until a note
              exists, so putting the only way to create one inside it would make
              the feature undiscoverable. No accept attribute — iOS ignores
@@ -1207,7 +1225,7 @@
         <span class="planner-step-number" id="review-step-number" aria-hidden="true">4</span>
         <div>
           <h2 class="planner-step-title" id="review-step-title">Review and adjust</h2>
-          <p class="planner-step-help" id="review-step-help">Drag the route to reshape it; it snaps to the nearest track. Tap retraced sections to remove detours.</p>
+          <p class="planner-step-help" id="review-step-help">Drag the route to reshape it, or redraw part of it in draw mode. Tap retraced sections to remove detours.</p>
         </div>
       </header>
       <div class="res-title">— Route log —</div>
@@ -1472,6 +1490,7 @@ const S = {
   plotSeq: 0,         // generation identity; bumped before aborting stale work
   shareFailed: false,
   busy: false,
+  drawing: false,     // draw mode: one finger draws a route instead of panning
 };
 
 let locatorMarker = null;
@@ -1664,7 +1683,7 @@ function setStart(ll) {
   S.start = ll;
   if (S.startMarker) S.startMarker.setLatLng(ll);
   else {
-    S.startMarker = L.marker(ll, { icon: startIcon, draggable: true }).addTo(map);
+    S.startMarker = L.marker(ll, { icon: startIcon, draggable: !S.drawing }).addTo(map);
     S.startMarker.on("dragend", () => {
       S.start = S.startMarker.getLatLng();
       renderWps();
@@ -1678,7 +1697,7 @@ function setEnd(ll) {
   S.end = ll;
   if (S.endMarker) S.endMarker.setLatLng(ll);
   else {
-    S.endMarker = L.marker(ll, { icon: endIcon, draggable: true }).addTo(map);
+    S.endMarker = L.marker(ll, { icon: endIcon, draggable: !S.drawing }).addTo(map);
     S.endMarker.on("dragend", () => { S.end = S.endMarker.getLatLng(); renderWps(); });
   }
   renderWps();
@@ -1693,7 +1712,7 @@ function clearPoint(which) {
 /* ---------------- waypoints (must-pass points) ---------------- */
 function addVia(ll, seq, fromDrag) {
   if (S.vias.length >= 8) return showStatus("err", "That's the most waypoints a route can take.");
-  const marker = L.marker(ll, { icon: viaIcon, draggable: true }).addTo(map);
+  const marker = L.marker(ll, { icon: viaIcon, draggable: !S.drawing }).addTo(map);
   // seq pins this waypoint to a position in the route; waypoints dropped on
   // the map have none and get angle-sorted instead (see orderedVias).
   // fromDrag marks one a route drag created: Find routes plans without it.
@@ -2566,6 +2585,7 @@ function openPointMenu(title, actions, clientX, clientY) {
 // desktop: right-click
 map.on("contextmenu", (e) => {
   L.DomEvent.preventDefault(e.originalEvent || e);
+  if (S.drawing) return;
   const oe = e.originalEvent || {};
   openMapMenu(e.latlng, oe.clientX || 0, oe.clientY || 0);
 });
@@ -2577,7 +2597,7 @@ map.on("contextmenu", (e) => {
   const cancel = () => { if (timer) { clearTimeout(timer); timer = null; } };
 
   el.addEventListener("touchstart", (ev) => {
-    if (ev.touches.length !== 1) return cancel();
+    if (ev.touches.length !== 1 || S.drawing) return cancel();   // a held pen is not a menu
     const t = ev.touches[0];
     sx = t.clientX; sy = t.clientY;
     latlng = map.mouseEventToLatLng(t);
@@ -2613,6 +2633,10 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     stopAreaPlacement(true);
     $("area-add").focus();
+  } else if (S.drawing) {
+    e.preventDefault();
+    if (draw.stroke) abortStroke();
+    else setDrawMode(false);
   }
 });
 
@@ -7611,8 +7635,14 @@ function wayWeights(spec) {
   return weights;
 }
 
-/* The closest point on a usable, already loaded way within `radiusM` of `ll`. */
-function snapToWay(ll, radiusM, weights, entries) {
+function metresPerPx(zoom, lat) {
+  return 40075016.686 * Math.cos(lat * Math.PI / 180) / 2 ** (zoom + 8);
+}
+
+/* The closest point on a usable, already loaded way within `radiusM` of `ll`.
+   The way already being followed (`prefer`) counts at half its distance, so
+   the handle or ink doesn't flicker between two parallel paths. */
+function snapToWay(ll, radiusM, weights, entries, prefer) {
   const dLng = radiusM / (111320 * Math.cos(ll.lat * Math.PI / 180)), dLat = radiusM / 111320;
   let bestScore = Infinity, best = null;
   entries.forEach((entry) => {
@@ -7622,8 +7652,9 @@ function snapToWay(ll, radiusM, weights, entries) {
       if (!weight || line.minLng > ll.lng + dLng || line.maxLng < ll.lng - dLng
           || line.minLat > ll.lat + dLat || line.maxLat < ll.lat - dLat) return;
       const hit = closestPointOnLine(line.pts, ll);
-      if (hit.metres <= radiusM && hit.metres * weight < bestScore) {
-        bestScore = hit.metres * weight;
+      const score = hit.metres * weight * (line === prefer ? 0.5 : 1);
+      if (hit.metres <= radiusM && score < bestScore) {
+        bestScore = score;
         best = { ll: hit.ll, line: line };
       }
     });
@@ -7651,9 +7682,10 @@ function deadEndError() {
 }
 
 /* The out-and-back whose tip is the handle, if the leg has one. */
-function appendixAtHandle(coords, handleLL) {
+function appendixAtHandle(coords, handleLL, minLen) {
   const tip = nearestRouteIndex(coords, handleLL).index;
-  const spur = spurRanges(coords).find((s) => s.from <= tip && tip <= s.to && s.len >= APPENDIX_M);
+  const least = minLen == null ? APPENDIX_M : minLen;
+  const spur = spurRanges(coords).find((s) => s.from <= tip && tip <= s.to && s.len >= least);
   return spur ? { spur: spur, tip: tip } : null;
 }
 
@@ -7713,7 +7745,7 @@ function enableRouteDragging(feature) {
 }
 
 function startRouteDrag(ev) {
-  if (S.busy || routeDrag || !S.lastRoute || !ev.isPrimary) return;
+  if (S.drawing || S.busy || routeDrag || !S.lastRoute || !ev.isPrimary) return;
   if (ev.pointerType === "mouse" && ev.button !== 0) return;
   // keep Leaflet from also starting a pan, and the browser from sending the
   // compatibility mouse events
@@ -7810,8 +7842,7 @@ function placeDragHandle(drag) {
   let snap = null;
   const zoom = map.getZoom();
   if (zoom >= WAY_MIN_MAP_ZOOM) {
-    const metresPerPx = 40075016.686 * Math.cos(pointer.lat * Math.PI / 180) / 2 ** (zoom + 8);
-    const radiusM = drag.snapPx * metresPerPx;
+    const radiusM = drag.snapPx * metresPerPx(zoom, pointer.lat);
     const entries = wayTilesAround(pointer, radiusM);
     entries.forEach((entry) => {
       if (entry.lines || drag.waiting.has(entry)) return;
@@ -7822,7 +7853,7 @@ function placeDragHandle(drag) {
         }
       }, () => {});
     });
-    snap = snapToWay(pointer, radiusM, drag.weights, entries);
+    snap = snapToWay(pointer, radiusM, drag.weights, entries, drag.snappedLine);
   }
 
   const line = snap ? snap.line : null;
@@ -7903,10 +7934,9 @@ async function commitReshape(base, plan, seq) {
   const lo = plan.lo, hi = plan.hi, a = plan.a, b = plan.b;
 
   // splice: everything before the span + the new leg + everything after
-  const merged = coords.slice(0, lo).concat(routeCoords(plan.leg)).concat(coords.slice(hi + 1));
   let leg = plan.leg;
   let feature = await rebuildFeature(
-    merged, oldFeature, leg, coords.slice(lo, hi + 1));
+    spliceRoute(coords, lo, hi, routeCoords(leg)), oldFeature, leg);
   if (base.generation !== S.plotSeq) return;
 
   // A drag must not undo trimming. If the new leg doubles back — usually
@@ -7923,9 +7953,8 @@ async function commitReshape(base, plan, seq) {
         [[a[0], a[1]], [plan.via.lng, plan.via.lat], [b[0], b[1]]], plan.pid,
         plan.avoid.concat(legBlocks));
       if (base.generation !== S.plotSeq) return;
-      const merged2 = coords.slice(0, lo).concat(routeCoords(leg2)).concat(coords.slice(hi + 1));
       const cand = await rebuildFeature(
-        merged2, oldFeature, leg2, coords.slice(lo, hi + 1));
+        spliceRoute(coords, lo, hi, routeCoords(leg2)), oldFeature, leg2);
       if (base.generation !== S.plotSeq) return;
       if (retracing(cand).pct < retracing(feature).pct) { feature = cand; leg = leg2; }
     } catch (e) {
@@ -7950,15 +7979,543 @@ async function commitReshape(base, plan, seq) {
   PLANROUTE_USAGE.routeGenerated(feature);
 }
 
-/* Rebuild a route feature from spliced coordinates, adjusting the totals by
-   the difference between the removed span and the new leg. */
-async function rebuildFeature(coords, oldFeature, newLeg, removedCoords) {
-  const spanLen = (cs) => {
-    let t = 0;
-    for (let i = 1; i < cs.length; i++) t += metresBetween(cs[i - 1], cs[i]);
-    return t;
+/* ---------------- drawing a route ----------------
+   Draw mode turns one finger into a pen; two fingers still pan and zoom
+   (Leaflet's pinch keeps the map under the fingers). While you draw, the ink
+   sticks to the nearest usable way, from the same tiles the drag handle uses.
+   That is display only. On lift the raw stroke goes to BRouter in one request,
+   as waypoints about 80 screen px apart.
+   Measured with a sloppy stroke (±39 m) over real Monsanto routes: raw points
+   every 300 m (80 px at zoom 15) kept 98–100% of the meant path with no
+   out-and-backs. Trail-snapped points landed some waypoints on side paths and
+   added 60–500 m out-and-backs, and denser points added detours (+15–70%).
+   A finger is off by pixels, not metres, so the spacing follows the zoom.
+   The first stroke makes the route: a loop if it closes where it began,
+   otherwise A to B. Each later stroke carries an A→B route on from its end,
+   and one that comes back to the start closes it into a loop. A stroke that
+   starts and ends on the route redraws only the part between those points. */
+const DRAW_WAYPOINT_PX = 80;     // stroke length between routing waypoints
+const DRAW_MAX_WAYPOINTS = 60;   // beyond this the spacing widens instead
+const DRAW_SAMPLE_PX = 4;        // pointer moves shorter than this add no ink
+const DRAW_CLOSE_PX = 40;        // a stroke ending this near its start is a loop
+const DRAW_ON_ROUTE_PX = 30;     // both ends this near the route redraw part of it
+const DRAW_OFF_LINE_PX = 25;     // stroke further than this from the result wasn't followed
+const DRAW_OFF_LINE_MIN_M = 40;
+const DRAW_MIN_M = 30;           // shorter strokes are taps
+const DRAW_CLEANUP_ROUNDS = 2;   // re-routes allowed to drop stray waypoints
+// A drawn waypoint is only a guide, so even a short fold at one is a wobble
+// (measured: 8–55 m out-and-backs, below the 60 m a dragged handle allows).
+const DRAW_FOLD_M = 10;
+const DRAW_UNDO_LIMIT = 10;
+const draw = {
+  stroke: null,   // the stroke in progress
+  undo: [],       // states to return to, newest last
+  bar: null,      // map control holding Undo and Done
+};
+
+const DrawBar = L.Control.extend({
+  options: { position: "topright" },
+  onAdd() {
+    const el = L.DomUtil.create("div", "draw-bar");
+    const hint = L.DomUtil.create("span", "draw-bar-hint", el);
+    hint.textContent = matchMedia("(pointer: coarse)").matches
+      ? "One finger draws, two move the map"
+      : "Drag to draw";
+    const undo = L.DomUtil.create("button", "mini-btn", el);
+    undo.type = "button";
+    undo.id = "draw-undo";
+    undo.textContent = "Undo";
+    undo.addEventListener("click", undoDraw);
+    const done = L.DomUtil.create("button", "mini-btn primary", el);
+    done.type = "button";
+    done.textContent = "Done";
+    done.addEventListener("click", () => setDrawMode(false));
+    L.DomEvent.disableClickPropagation(el);
+    return el;
+  },
+});
+
+function syncMarkerDragging() {
+  [S.startMarker, S.endMarker].concat(S.vias.map((v) => v.marker)).forEach((marker) => {
+    if (!marker || !marker.dragging) return;
+    if (S.drawing) marker.dragging.disable();
+    else marker.dragging.enable();
+  });
+}
+
+function updateDrawUndo() {
+  const button = $("draw-undo");
+  if (button) button.disabled = !draw.undo.length || S.busy;
+}
+
+function setDrawMode(on) {
+  if (S.drawing === on) return;
+  if (on) {
+    if (S.candidateSearch) cancelCandidateSearch(true);
+    stopAreaPlacement(false);
+    S.addingVia = false;
+    map.getContainer().style.cursor = "";
+    closeMapMenu(false);
+  } else {
+    abortStroke();
+  }
+  S.drawing = on;
+  map.getContainer().classList.toggle("drawing", on);
+  $("draw-route").setAttribute("aria-pressed", String(on));
+  if (on) map.dragging.disable();
+  else map.dragging.enable();
+  syncMarkerDragging();
+  draw.undo = [];
+  if (on) {
+    draw.bar = new DrawBar().addTo(map);
+    updateDrawUndo();
+    // on a phone the sheet covers most of the map; drawing needs the map
+    if (sheetIsMobile()) setSheetCollapsed(true);
+    showStatus("info", "Draw along the paths you want and lift to route it. Draw again to carry"
+      + " on from the end, and finish where you began for a loop. Start and end on the route"
+      + " to redraw just that part.");
+  } else {
+    draw.bar.remove();
+    draw.bar = null;
+  }
+}
+
+$("draw-route").addEventListener("click", () => setDrawMode(!S.drawing));
+
+map.getContainer().addEventListener("pointerdown", (ev) => {
+  if (!S.drawing || ev.target.closest(".leaflet-control")) return;
+  if (draw.stroke) {
+    // a second finger: this is a pinch, not a line
+    if (ev.pointerId !== draw.stroke.pointerId) abortStroke();
+    return;
+  }
+  if (!ev.isPrimary || S.busy) return;
+  if (ev.pointerType === "mouse") {
+    if (ev.button !== 0) return;
+    ev.preventDefault();   // no text selection or image drag under the mouse
+  }
+  beginStroke(ev);
+});
+
+function beginStroke(ev) {
+  const ll = map.mouseEventToLatLng(ev);
+  draw.stroke = {
+    pointerId: ev.pointerId,
+    zoom: map.getZoom(),
+    snapPx: WAY_SNAP_PX[ev.pointerType] || WAY_SNAP_PX.touch,
+    weights: wayWeights({ vehicle: S.vehicle, trails: $("opt-avoid").checked }),
+    raw: [ll],                          // where the finger went: this is what gets routed
+    lastX: ev.clientX, lastY: ev.clientY,
+    inked: 0,                           // raw points already drawn as ink
+    line: null,                         // the way the ink is following
+    waiting: new Set(),                 // tiles that re-ink the stroke when they arrive
+    frame: null,
+    ink: L.polyline([], {
+      color: routeNeedsLightOutline() ? "#ffffff" : "#2c5a44",
+      weight: 5, opacity: .85, lineCap: "round", lineJoin: "round", interactive: false,
+    }).addTo(map),
   };
-  const delta = spanLen(routeCoords(newLeg)) - spanLen(removedCoords);
+  if (draw.stroke.zoom >= WAY_MIN_MAP_ZOOM) wayTilesAround(ll, WAY_PREFETCH_M);
+  window.addEventListener("pointermove", moveStroke);
+  window.addEventListener("pointerup", endStroke);
+  window.addEventListener("pointercancel", endStroke);
+  inkNewPoints(draw.stroke);
+}
+
+function moveStroke(ev) {
+  const stroke = draw.stroke;
+  if (!stroke || ev.pointerId !== stroke.pointerId) return;
+  if (Math.hypot(ev.clientX - stroke.lastX, ev.clientY - stroke.lastY) < DRAW_SAMPLE_PX) return;
+  stroke.lastX = ev.clientX;
+  stroke.lastY = ev.clientY;
+  stroke.raw.push(map.mouseEventToLatLng(ev));
+  if (stroke.frame == null) stroke.frame = requestAnimationFrame(() => inkNewPoints(stroke));
+}
+
+/* Where the ink for one raw point goes: on the nearest usable way, or under
+   the finger when none is close or its tiles haven't arrived. */
+function inkPoint(stroke, ll) {
+  if (stroke.zoom < WAY_MIN_MAP_ZOOM) return ll;
+  const radiusM = stroke.snapPx * metresPerPx(stroke.zoom, ll.lat);
+  const entries = wayTilesAround(ll, radiusM);
+  entries.forEach((entry) => {
+    if (entry.lines || stroke.waiting.has(entry)) return;
+    stroke.waiting.add(entry);
+    entry.promise.then(() => { if (draw.stroke === stroke) reinkStroke(stroke); }, () => {});
+  });
+  const hit = snapToWay(ll, radiusM, stroke.weights, entries, stroke.line);
+  stroke.line = hit ? hit.line : null;
+  return hit ? hit.ll : ll;
+}
+
+function inkNewPoints(stroke) {
+  stroke.frame = null;
+  for (; stroke.inked < stroke.raw.length; stroke.inked++) {
+    stroke.ink.addLatLng(inkPoint(stroke, stroke.raw[stroke.inked]));
+  }
+}
+
+function reinkStroke(stroke) {
+  stroke.line = null;
+  stroke.ink.setLatLngs(stroke.raw.slice(0, stroke.inked).map((ll) => inkPoint(stroke, ll)));
+}
+
+function detachStroke(stroke) {
+  window.removeEventListener("pointermove", moveStroke);
+  window.removeEventListener("pointerup", endStroke);
+  window.removeEventListener("pointercancel", endStroke);
+  if (stroke.frame != null) cancelAnimationFrame(stroke.frame);
+  draw.stroke = null;
+}
+
+function abortStroke() {
+  const stroke = draw.stroke;
+  if (!stroke) return;
+  detachStroke(stroke);
+  map.removeLayer(stroke.ink);
+}
+
+function endStroke(ev) {
+  const stroke = draw.stroke;
+  if (!stroke || ev.pointerId !== stroke.pointerId) return;
+  detachStroke(stroke);
+  const pts = stroke.raw.map((ll) => [ll.lng, ll.lat]);
+  if (ev.type === "pointercancel" || pts.length < 3 || lineMetres(pts) < DRAW_MIN_M) {
+    map.removeLayer(stroke.ink);
+    return;
+  }
+  // The release lands a click on the map; it must not reach the map's handlers.
+  const swallow = (c) => { c.stopPropagation(); c.preventDefault(); };
+  map.getContainer().addEventListener("click", swallow, { capture: true, once: true });
+  setTimeout(() => map.getContainer().removeEventListener("click", swallow, { capture: true }), 0);
+  routeStroke(stroke, pts);
+}
+
+function lineMetres(pts) {
+  let metres = 0;
+  for (let i = 1; i < pts.length; i++) metres += metresBetween(pts[i - 1], pts[i]);
+  return metres;
+}
+
+/* Indices of interior stroke points about `stepM` apart, none in the last
+   half step (a waypoint right before the end only adds a kink). */
+function strokeWaypoints(pts, stepM) {
+  const total = lineMetres(pts);
+  const out = [];
+  let since = 0, run = 0;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const d = metresBetween(pts[i - 1], pts[i]);
+    since += d;
+    run += d;
+    if (since >= stepM && total - run >= stepM / 2) { out.push(i); since = 0; }
+  }
+  return out;
+}
+
+/* Does the stroke reverse at point i, as at the tip of a deliberate
+   out-and-back to a viewpoint? Compares the heading spanM before and after. */
+function strokeTurnsBack(pts, i, spanM) {
+  const walk = (dir) => {
+    let j = i, acc = 0;
+    while (j + dir >= 0 && j + dir < pts.length && acc < spanM) {
+      acc += metresBetween(pts[j], pts[j + dir]);
+      j += dir;
+    }
+    return pts[j];
+  };
+  const a = walk(-1), b = walk(1), p = pts[i];
+  const kx = Math.cos(p[1] * Math.PI / 180);
+  const ux = (p[0] - a[0]) * kx, uy = p[1] - a[1];
+  const vx = (b[0] - p[0]) * kx, vy = b[1] - p[1];
+  const nu = Math.hypot(ux, uy), nv = Math.hypot(vx, vy);
+  return nu > 0 && nv > 0 && (ux * vx + uy * vy) / (nu * nv) < -0.5;   // turned more than 120°
+}
+
+/* The parts of the stroke the route doesn't follow, as polylines. */
+function strokeOffRoute(pts, routeLine, offM) {
+  const far = pts.map((p) => closestPointOnLine(routeLine, L.latLng(p[1], p[0])).metres > offM);
+  const runs = [];
+  let metres = 0;
+  for (let i = 1; i < pts.length; i++) {
+    if (!far[i - 1] && !far[i]) continue;
+    metres += metresBetween(pts[i - 1], pts[i]);
+    const last = runs[runs.length - 1];
+    if (last && last.end === i - 1) { last.pts.push(pts[i]); last.end = i; }
+    else runs.push({ pts: [pts[i - 1], pts[i]], end: i });
+  }
+  return { runs: runs.map((r) => r.pts), metres: metres };
+}
+
+/* Each place the route passes within `near` of ll, as the index nearest that
+   pass. A route using a road twice passes some points twice. Measured to the
+   segments, so a long straight stretch with no vertex nearby still counts. */
+function routePasses(coords, ll, near) {
+  const kx = 111320 * Math.cos(ll.lat * Math.PI / 180), ky = 111320;
+  const passes = [];
+  let best = null;
+  for (let k = 1; k < coords.length; k++) {
+    const ax = (coords[k - 1][0] - ll.lng) * kx, ay = (coords[k - 1][1] - ll.lat) * ky;
+    const dx = (coords[k][0] - ll.lng) * kx - ax, dy = (coords[k][1] - ll.lat) * ky - ay;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+    const d = Math.hypot(ax + t * dx, ay + t * dy);
+    if (d <= near) {
+      if (!best || d < best.metres) best = { index: t < 0.5 ? k - 1 : k, metres: d };
+    } else if (best) {
+      passes.push(best);
+      best = null;
+    }
+  }
+  if (best) passes.push(best);
+  return passes;
+}
+
+/* What a finished stroke means for the active route. */
+function strokePlan(pts, mpp) {
+  const first = L.latLng(pts[0][1], pts[0][0]);
+  const last = L.latLng(pts[pts.length - 1][1], pts[pts.length - 1][0]);
+  const active = S.lastRoute;
+  if (!active) {
+    return { kind: dragMetres(first, last) <= DRAW_CLOSE_PX * mpp ? "loop" : "dest", pts: pts };
+  }
+  const coords = routeCoords(active.feature);
+  const near = DRAW_ON_ROUTE_PX * mpp;
+  const isLoop = active.spec.mode === "loop";
+  const routeEnd = coords[coords.length - 1];
+  const fromEnd = !isLoop && metresBetween(pts[0], routeEnd) <= near;
+
+  // From the end of an A→B back to its start: close it into a loop.
+  if (fromEnd && metresBetween(pts[pts.length - 1], coords[0]) <= DRAW_CLOSE_PX * mpp) {
+    return { kind: "extend", pts: pts, active: active, coords: coords, joined: true, closes: true };
+  }
+  const froms = routePasses(coords, first, near), tos = routePasses(coords, last, near);
+  if (!froms.length || !tos.length) {
+    if (isLoop) {
+      return { error: "This loop is closed. Draw from the route back onto it to change part"
+        + " of it, or press reset to start a new route." };
+    }
+    // Anything else carries the route on from its end. A stroke drawn towards
+    // the end is turned round; one starting elsewhere is joined to the end.
+    const toEnd = !fromEnd && metresBetween(pts[pts.length - 1], routeEnd) <= near;
+    return { kind: "extend", pts: toEnd ? pts.slice().reverse() : pts, active: active,
+      coords: coords, joined: fromEnd || toEnd, closes: false };
+  }
+
+  // Redraw part of the route: the shortest stretch between the two ends, when
+  // the route passes either end more than once.
+  const along = [0];
+  for (let k = 1; k < coords.length; k++) along.push(along[k - 1] + metresBetween(coords[k - 1], coords[k]));
+  let pick = null;
+  froms.forEach((a) => tos.forEach((b) => {
+    const arc = Math.abs(along[b.index] - along[a.index]);
+    if (!pick || arc < pick.arc) pick = { a: a.index, b: b.index, arc: arc };
+  }));
+  // Run the stroke the way the route runs.
+  let lo = pick.a, hi = pick.b, line = pts;
+  if (lo > hi) { lo = pick.b; hi = pick.a; line = pts.slice().reverse(); }
+  hi = Math.min(coords.length - 1, Math.max(hi, lo + 1));   // a detour from one spot replaces one step
+  if (active.spec.mode === "loop" && pick.arc > along[along.length - 1] / 2) {
+    return { error: "The shorter way between those two points passes the loop's start."
+      + " Redraw a part that doesn't cross the start, or draw a new loop from it." };
+  }
+  return { kind: "section", pts: line, active: active, coords: coords, lo: lo, hi: hi };
+}
+
+async function routeStroke(stroke, pts) {
+  const mpp = metresPerPx(stroke.zoom, pts[0][1]);
+  const plan = strokePlan(pts, mpp);
+  if (plan.error) {
+    map.removeLayer(stroke.ink);
+    showStatus("err", plan.error);
+    return;
+  }
+  const line = plan.pts;
+  const section = plan.kind === "section", extend = plan.kind === "extend";
+  const routeEnd = extend ? plan.coords[plan.coords.length - 1] : null;
+  const ends = section ? [plan.coords[plan.lo], plan.coords[plan.hi]]
+    : extend ? [routeEnd, plan.closes ? plan.coords[0] : line[line.length - 1]]
+    : [line[0], plan.kind === "loop" ? line[0] : line[line.length - 1]];
+  // a stroke that doesn't start at the route's end still has to begin where it was drawn
+  const via = extend && !plan.joined ? [line[0]] : [];
+  const step = Math.max(DRAW_WAYPOINT_PX * mpp, lineMetres(line) / (DRAW_MAX_WAYPOINTS + 1));
+  const settings = section || extend ? plan.active.spec : {
+    vehicle: S.vehicle, trails: $("opt-avoid").checked, flat: $("opt-flat").checked,
+  };
+
+  const generation = ++S.plotSeq;
+  const go = $("go");
+  S.busy = true;
+  go.disabled = true;
+  go.textContent = "Routing…";
+  updateDrawUndo();
+  showStatus("info", section ? "Redrawing that part…" : extend ? "Adding your line…" : "Routing your line…");
+  try {
+    const pid = await getProfileId(settings.vehicle, settings.trails, settings.flat, false);
+    if (generation !== S.plotSeq) return;
+    // Route the stroke, then drop any waypoint the route only reaches by going
+    // out and straight back — it was a wobble onto a side path — unless the
+    // stroke itself turns back there.
+    let keep = strokeWaypoints(line, step);
+    let feature;
+    for (let round = 0; ; round++) {
+      const points = [ends[0]].concat(via, keep.map((i) => line[i]), [ends[1]])
+        .map((p) => [p[0], p[1]]);
+      feature = await brouterRoute(points, pid);
+      if (generation !== S.plotSeq) return;
+      if (round === DRAW_CLEANUP_ROUNDS) break;
+      const coords = routeCoords(feature);
+      const stray = keep.filter((i) => !strokeTurnsBack(line, i, step / 2)
+        && appendixAtHandle(coords, L.latLng(line[i][1], line[i][0]), DRAW_FOLD_M));
+      if (!stray.length) break;
+      keep = keep.filter((i) => !stray.includes(i));
+    }
+
+    const offM = Math.max(DRAW_OFF_LINE_MIN_M, DRAW_OFF_LINE_PX * mpp);
+    const off = strokeOffRoute(line, routeCoords(feature), offM);
+    let note;
+    if (section) {
+      const coords = plan.coords;
+      const rebuilt = await rebuildFeature(
+        spliceRoute(coords, plan.lo, plan.hi, routeCoords(feature)), plan.active.feature, feature);
+      if (generation !== S.plotSeq) return;
+      pushDrawUndo();
+      // waypoints on the replaced stretch are no longer on the route
+      S.vias.filter((v) => {
+        const k = nearestRouteIndex(coords, v.ll).index;
+        return k > plan.lo && k < plan.hi;
+      }).forEach((v) => removeVia(S.vias.indexOf(v)));
+      note = "Redrew that part — the route is now "
+        + (routeStats(rebuilt).dist / 1000).toFixed(1) + " km.";
+      feature = rebuilt;
+      drawRoute(feature, null, Object.assign({}, plan.active.spec, { vias: specVias(plan.active.spec.start) }));
+    } else if (extend) {
+      const coords = plan.coords, last = coords.length - 1;
+      const rebuilt = await rebuildFeature(
+        spliceRoute(coords, last, last, routeCoords(feature)), plan.active.feature, feature);
+      if (generation !== S.plotSeq) return;
+      pushDrawUndo();
+      const before = routeStats(plan.active.feature).dist / 1000;
+      const km = routeStats(rebuilt).dist / 1000;
+      const end = line[line.length - 1];
+      const spec = Object.assign({}, plan.active.spec, plan.closes
+        ? { mode: "loop", end: null, targetKm: clampTargetKm(km) }
+        : { end: L.latLng(end[1], end[0]) }, { vias: specVias(plan.active.spec.start) });
+      applyRouteSpec(spec);
+      note = plan.closes
+        ? "Closed the loop: " + km.toFixed(1) + " km."
+        : "Added " + (km - before).toFixed(1) + " km — the route is now " + km.toFixed(1) + " km.";
+      feature = rebuilt;
+      drawRoute(feature, null, spec);
+    } else {
+      const km = routeStats(feature).dist / 1000;
+      const spec = {
+        mode: plan.kind, vehicle: settings.vehicle, trails: settings.trails, flat: settings.flat,
+        allowRetrace: !!($("opt-retrace") && $("opt-retrace").checked),
+        targetKm: plan.kind === "loop" ? clampTargetKm(km) : Number($("dist").value),
+        start: L.latLng(line[0][1], line[0][0]),
+        end: plan.kind === "loop" ? null : L.latLng(line[line.length - 1][1], line[line.length - 1][0]),
+        vias: [],
+      };
+      pushDrawUndo();
+      applyRouteSpec(spec);
+      S.avoidNogos = null;
+      note = (plan.kind === "loop" ? "Drawn loop: " : "Drawn route: ") + km.toFixed(1) + " km.";
+      drawRoute(feature, null, spec);
+    }
+    if (off.metres >= offM) {
+      off.runs.forEach((run) => L.polyline(run.map((p) => [p[1], p[0]]), {
+        color: "#a33217", weight: 3, opacity: .9, dashArray: "4 6", interactive: false,
+      }).addTo(S.routeLayer));
+      note += " About " + Math.round(off.metres / 10) * 10 + " m of your line has no mapped"
+        + " way the route could take (dashed red).";
+    }
+    showStatus("info", note);
+    syncMarkerDragging();
+    PLANROUTE_USAGE.routeGenerated(feature);
+  } catch (e) {
+    if (generation === S.plotSeq) showStatus("err", e.message);
+  } finally {
+    map.removeLayer(stroke.ink);
+    if (generation === S.plotSeq) {
+      S.busy = false;
+      go.disabled = false;
+      go.textContent = "Find routes ›";
+    }
+    updateDrawUndo();
+  }
+}
+
+/* A loop's distance setting, within what the distance slider allows. */
+function clampTargetKm(km) {
+  const dist = $("dist");
+  return Math.min(Number(dist.max), Math.max(Number(dist.min), Math.round(km)));
+}
+
+function pushDrawUndo() {
+  draw.undo.push({
+    route: S.lastRoute,
+    avoidNogos: S.avoidNogos ? S.avoidNogos.slice() : null,
+    mode: S.mode, start: S.start, end: S.end,
+  });
+  if (draw.undo.length > DRAW_UNDO_LIMIT) draw.undo.shift();
+}
+
+function undoDraw() {
+  const prev = draw.undo.pop();
+  if (!prev || S.busy) return;
+  if (prev.route) {
+    applyRouteSpec(prev.route.spec);
+    S.plotSeq++;
+    S.avoidNogos = prev.avoidNogos;
+    restoreActiveSnapshot(prev.route, "Undid the last drawing.");
+  } else {
+    clearRouteInputs();
+    const mode = document.querySelector('#seg-mode button[data-v="' + prev.mode + '"]');
+    if (mode) mode.click();
+    if (prev.start) setStart(prev.start);
+    if (prev.end) setEnd(prev.end);
+    showStatus("info", "Undid the last drawing.");
+  }
+  syncMarkerDragging();
+  updateDrawUndo();
+}
+
+/* Put a new leg in place of coords[lo..hi]. The leg starts and ends on the
+   route, but BRouter may reach those points from the far side, so the joined
+   route runs a few steps past a join along the old route and straight back
+   (measured: 96 m and 124 m out-and-backs at the two joins of a redrawn
+   section). That fold is cut, so a dragged or redrawn section joins cleanly.
+   Only a fold reaching back into the old route counts: one that starts at the
+   join itself, like a drawn detour to a viewpoint, is kept. The folds come
+   from spurRanges, which tolerates an extra vertex on one arm (an exact
+   point-by-point match stopped early and left a 76 m remainder). */
+const SAME_POINT_M = 1;
+
+function spliceRoute(coords, lo, hi, legCoords) {
+  const same = (a, b) => metresBetween(a, b) < SAME_POINT_M;
+  const head = coords.slice(0, lo), tail = coords.slice(hi + 1), leg = legCoords.slice();
+  if (head.length && leg.length > 1 && same(leg[0], head[head.length - 1])) leg.shift();
+  if (tail.length && leg.length > 1 && same(leg[leg.length - 1], tail[0])) leg.pop();
+  const out = head.concat(leg, tail);
+  let headJoin = head.length, tailJoin = head.length + leg.length - 1;
+  for (let cuts = 0; cuts < 4; cuts++) {
+    // a spur runs out at index `from` and is back on the same spot at `to`
+    const fold = spurRanges(out).find((s) =>
+      (s.from < headJoin && s.to >= headJoin) || (s.from <= tailJoin && s.to > tailJoin));
+    if (!fold) break;
+    const removed = fold.to - fold.from + 1;
+    out.splice(fold.from, removed);
+    const shift = (join) => join > fold.to ? join - removed : Math.min(join, fold.from);
+    headJoin = shift(headJoin);
+    tailJoin = shift(tailJoin);
+  }
+  return out;
+}
+
+/* Rebuild a route feature from spliced coordinates, adjusting the totals by
+   how much the splice changed the route's length. */
+async function rebuildFeature(coords, oldFeature, newLeg) {
+  const delta = lineMetres(coords) - lineMetres(routeCoords(oldFeature));
   const climb = (cs) => {
     let up = 0, down = 0;
     for (let i = 1; i < cs.length; i++) {
@@ -8108,8 +8665,7 @@ async function avoidRetrace(atLL) {
       const merged = coords.slice(0, spur.from).concat(coords.slice(spur.to + 1));
       if (merged.length > 8) {
         feature = await rebuildFeature(merged, oldFeature,
-          { type: "Feature", geometry: { type: "LineString", coordinates: [] }, properties: {} },
-          coords.slice(spur.from, spur.to + 1));
+          { type: "Feature", geometry: { type: "LineString", coordinates: [] }, properties: {} });
         if (generation !== S.plotSeq) return;
       }
     }
@@ -8120,8 +8676,7 @@ async function avoidRetrace(atLL) {
         const bridge = await brouterRoute([[a[0], a[1]], [b[0], b[1]]], pid, nogos);
         if (generation !== S.plotSeq) return;
         const merged = coords.slice(0, spur.from).concat(routeCoords(bridge)).concat(coords.slice(spur.to + 1));
-        feature = await rebuildFeature(
-          merged, oldFeature, bridge, coords.slice(spur.from, spur.to + 1));
+        feature = await rebuildFeature(merged, oldFeature, bridge);
         if (generation !== S.plotSeq) return;
       } catch (e) {
         if (generation !== S.plotSeq) return;
@@ -8208,14 +8763,18 @@ function renderRoute(feature, spec, interactive) {
           className: "retrace-dot", bubblingMouseEvents: false,
         }).bindTooltip("Walked twice — tap to route around it");
         dot.on("mousedown touchstart", (e) => L.DomEvent.stop(e));
-        dot.on("click", (e) => { L.DomEvent.stop(e); avoidRetrace(L.latLng(s.lat, s.lng)); });
+        dot.on("click", (e) => {
+          L.DomEvent.stop(e);
+          if (!S.drawing) avoidRetrace(L.latLng(s.lat, s.lng));
+        });
         dot.addTo(S.routeLayer);
       });
     }
   }
 
   const bounds = outline.getBounds();
-  fitVisible(bounds);
+  // while drawing, the map stays where the pen is
+  if (!S.drawing) fitVisible(bounds);
   const st = routeStats(feature);
   $("r-dist").textContent = st.dist >= 1000 ? (st.dist / 1000).toFixed(1) + " km" : Math.round(st.dist) + " m";
   const h = Math.floor(st.time / 3600), m = Math.round((st.time % 3600) / 60);
@@ -8232,7 +8791,7 @@ function renderRoute(feature, spec, interactive) {
   $("review-step-title").textContent =
     interactive ? "Review and adjust" : "Compare this route";
   $("review-step-help").textContent = interactive
-    ? "Drag the route to reshape it; it snaps to the nearest track. Tap retraced sections to remove detours."
+    ? "Drag the route to reshape it, or redraw part of it in draw mode. Tap retraced sections to remove detours."
     : "Check the distance, terrain evidence, and elevation before choosing it.";
   $("results").classList.add("show");
   $("results").classList.toggle("preview", !interactive);
